@@ -10,8 +10,8 @@
 # Go build artifacts
 /bin/
 /dist/
-cdt-management
-cdt-management.exe
+/cdt-management
+/cdt-management.exe
 *.test
 *.out
 coverage.txt

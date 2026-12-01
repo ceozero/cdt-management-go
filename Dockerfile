@@ -13,7 +13,7 @@ RUN npm ci --ignore-scripts
 COPY web-glass ./
 RUN npm run build
 
-FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 ARG VERSION=1.8.6

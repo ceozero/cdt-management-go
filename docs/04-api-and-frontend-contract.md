@@ -71,7 +71,7 @@
 | 12 | `DELETE /api/v1/servers/{server_id}` | 登录 + CSRF | 级联删除服务器、解绑关联 DNS、收尾未完成事件 |
 | 13 | `POST /api/v1/servers/{server_id}/refresh` | 登录 + CSRF | 实时查询单台 ECS 状态与 CDT 流量并落库采样，返回最新快照 |
 | 14 | `POST /api/v1/servers/{server_id}/billing` | 登录 + CSRF | 强制刷新单台 BSS 余额与月账单；功能未开或实例不存在返 `400`；双接口均失败返 `502` |
-| 15 | `POST /api/v1/servers/{server_id}/actions/{action}` | 登录 + CSRF | 手动开关机（`start` / `stop`）：拦截已被换班组或保活接管、或均衡组当班中的机器；同目标状态已有 `running` 事件时幂等返回，不重复打阿里云 |
+| 15 | `POST /api/v1/servers/{server_id}/actions/{action}` | 登录 + CSRF | 手动开关机（`start` / `stop`）：若机器所在均衡组正在切换（`starting` / `switching`）则拦截；已被换班组/保活/均衡组托管时允许下发并在 `managed_note` 与事件详情中提示托管归属（前端按 `managed` 状态禁用对应按钮）；同目标状态已有 `running` 事件时幂等返回，不重复打阿里云 |
 | 16 | `GET /api/v1/servers/{server_id}/samples` | 仅登录 | Query `hours`（钳制在 `1..720`，默认 `72`），返回流量采样点列表 |
 | 17 | `GET /api/v1/keepalives` | 仅登录 | 返回 `{items: Keepalive[]}`，实时计算每项 `in_window` |
 | 18 | `POST /api/v1/keepalives` | 登录 + CSRF | 添加单机保活：执行 `owners.EnsureFree` 互斥校验与窗口成对校验，原子 Upsert |

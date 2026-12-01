@@ -23,6 +23,11 @@ func Handler(bootFn BootSettingsFunc) http.Handler {
 	if err != nil {
 		panic(err)
 	}
+	return HandlerWithFS(sub, bootFn)
+}
+
+// HandlerWithFS builds the SPA & dual-skin static asset handler against any fs.FS (used by unit tests too).
+func HandlerWithFS(sub fs.FS, bootFn BootSettingsFunc) http.Handler {
 	fileServer := http.FileServer(http.FS(sub))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -36,13 +41,23 @@ func Handler(bootFn BootSettingsFunc) http.Handler {
 			return
 		}
 
+		isHashedAssetDir := strings.HasPrefix(upath, "assets/") || strings.HasPrefix(upath, "glass/assets/")
+
 		// Serve exact static asset if it exists as a regular file (and isn't index.html needing boot script)
 		if upath != "" && upath != "index.html" && upath != "glass/index.html" {
 			if info, err := fs.Stat(sub, upath); err == nil && !info.IsDir() {
-				if ctype := mime.TypeByExtension(path.Ext(upath)); ctype != "" {
+				ext := strings.ToLower(path.Ext(upath))
+				if ctype := mime.TypeByExtension(ext); ctype != "" {
 					w.Header().Set("Content-Type", ctype)
+				} else if ext == ".webp" {
+					w.Header().Set("Content-Type", "image/webp")
 				}
 				fileServer.ServeHTTP(w, r)
+				return
+			}
+			// Never return 200 text/html for missing JS/CSS bundles under /assets/ or /glass/assets/
+			if isHashedAssetDir {
+				http.NotFound(w, r)
 				return
 			}
 		}
