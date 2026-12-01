@@ -1,7 +1,9 @@
 services:
   cdt-management:
-    build: .
+    # 默认拉取 GitHub Actions 自动发布的最新镜像；也可指定提交短哈希，如 ghcr.io/ceozero/cdt-management-go:<short-sha>
     image: ghcr.io/ceozero/cdt-management-go:latest
+    # 如需本地源码构建，取消下方注释并执行 docker compose up -d --build
+    # build: .
     container_name: cdt-management
     restart: unless-stopped
     init: true

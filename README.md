@@ -22,10 +22,13 @@
 
 ## 快速部署（Docker Compose）
 
+每次提交推送到 `main` 分支后，GitHub Actions 会自动构建 `linux/amd64` 与 `linux/arm64` 多架构镜像并直接发布至 GHCR：
+- 最新镜像：`ghcr.io/ceozero/cdt-management-go:latest`
+- 按提交短哈希固定版本：`ghcr.io/ceozero/cdt-management-go:<7位提交短哈希>`
+
 ```yaml
 services:
   cdt-management:
-    build: .
     image: ghcr.io/ceozero/cdt-management-go:latest
     container_name: cdt-management-go
     restart: unless-stopped
@@ -47,10 +50,10 @@ services:
       start_period: 10s
 ```
 
-启动服务：
+拉取并启动服务：
 
 ```bash
-docker compose up -d --build
+docker compose pull && docker compose up -d
 ```
 
 浏览器访问 `http://127.0.0.1:8282` 完成管理员初始化即可使用。本地 UI 联调可开启模拟模式（不调用真实阿里云与 Cloudflare 接口）：
