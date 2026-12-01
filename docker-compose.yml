@@ -1,0 +1,29 @@
+services:
+  cdt-management:
+    build: .
+    image: ghcr.io/ceozero/cdt-management-go:latest
+    container_name: cdt-management
+    restart: unless-stopped
+    init: true
+    ports:
+      - "8282:8080"
+    environment:
+      TZ: Asia/Shanghai
+      CDT_DATA_DIR: /data
+      # 容器启动时默认将 /data 属主修复为 10001:10001 并降权运行。
+      # 若宿主机目录属于特定用户（NAS / 家目录部署），取消下方注释即可按指定身份运行：
+      # PUID: 1000
+      # PGID: 1000
+    volumes:
+      - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "/app/cdt-management", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

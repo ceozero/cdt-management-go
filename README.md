@@ -1,0 +1,82 @@
+# CDT-Management (Go Edition)
+
+基于 Go 语言全面重写的阿里云 CDT / 抢占式 ECS 实例自动化控制台：**单机保活 + 多机联合换班 + 多机流量均衡 + Cloudflare DDNS + 多渠道通知**。
+
+本项目为 [BeacherZ/cdt-management](https://github.com/BeacherZ/cdt-management) 的 Go 重写版本，100% 保留原版经典绿与蓝色毛玻璃双皮肤 Web 前端体验及全部业务边界规则，同时编译为**零外部运行时依赖、免 CGO 的单静态二进制**，专为 Docker Compose 轻量自托管设计。
+
+---
+
+## 核心特性与 Go 重写优势
+
+- **单静态二进制 & ~20MB 极小镜像**：`CGO_ENABLED=0` 纯 Go 编译，内置 `classic` / `glass` 双套前端静态资源与全量 `time/tzdata` 时区数据，`linux/amd64` 与 `linux/arm64` 原生秒级交叉编译。
+- **超低资源占用**：常驻内存约 `15–25 MB`，支持 NAS、树莓派、软路由与小内存 VPS 长期稳定运行。
+- **全新规范化 SQLite 存储**：基于 `modernc.org/sqlite` 构建「1 写池串行 + N 读池并发」架构，开启 `WAL` 与 `FOREIGN KEY ... ON DELETE CASCADE`，彻底清理旧版演进遗留的魔术标记与历史补丁列。
+- **完整业务能力闭环**：
+  - **单机保活**：支持跨午夜运行时段与月内日期交集窗口、窗口外主动节省停机、被抢占无限重试合并单事件、超限自动停机。
+  - **多机联合换班**：支持按小时轮换（平移锚点无分叉手动换班）、固定 24 小时时刻表、按月排班（末位自动伸缩 + 起不来按天代班次日归还），内置 10 秒换班加速通道与三重预算刹车。
+  - **多机流量均衡**：按可用最少累计流量选机，支持差值阈值与最短当班防抖，严格遵循「接替机 Running → 切 DNS → 按策略停旧机 → 等到位结算」安全顺序。
+  - **显式 DNS 绑定与通知脱敏**：Cloudflare A 记录显式多域名绑定、关键节点 `verify` 实查防谎报；支持 Telegram（含 HTTP/SOCKS5 代理）、SMTP（SSL/STARTTLS）与自定义 Webhook，全链路凭据加密与异常脱敏。
+- **开箱即用容器化体验**：自动处理 `/data` 挂载目录 `PUID`/`PGID` 属主修复并降权至非 root（默认 `10001:10001`），内置 `cdt-management healthcheck` 探活子命令。
+
+---
+
+## 快速部署（Docker Compose）
+
+```yaml
+services:
+  cdt-management:
+    build: .
+    image: ghcr.io/ceozero/cdt-management-go:latest
+    container_name: cdt-management-go
+    restart: unless-stopped
+    init: true
+    ports:
+      - "8282:8080"
+    environment:
+      TZ: Asia/Shanghai
+      CDT_DATA_DIR: /data
+      # PUID: 1000
+      # PGID: 1000
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "/app/cdt-management", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+```
+
+启动服务：
+
+```bash
+docker compose up -d --build
+```
+
+浏览器访问 `http://127.0.0.1:8282` 完成管理员初始化即可使用。本地 UI 联调可开启模拟模式（不调用真实阿里云与 Cloudflare 接口）：
+
+```bash
+CDT_DRY_RUN=1 CDT_MOCK_OP_DELAY=1 ./cdt-management
+```
+
+---
+
+## 架构、规则与边界文档导航
+
+在阅读或修改代码前，请先查阅 `docs/` 目录下的设计基线文档：
+
+| 文档 | 内容摘要 |
+| :--- | :--- |
+| [AGENTS.md](./AGENTS.md) | 编码总纲、分层依赖红线、安全脱敏铁律与开发工作流 |
+| [docs/01-architecture.md](./docs/01-architecture.md) | 总体架构：进程并发模型、Go 技术选型、单二进制嵌入、容器降权设计 |
+| [docs/02-boundaries-and-scope.md](./docs/02-boundaries-and-scope.md) | 重写边界：100% 兼容契约 vs 内部重构自由度 vs 明确废弃的历史包袱 |
+| [docs/03-database-schema.md](./docs/03-database-schema.md) | 全新 SQLite 数据库方案：规范化 DDL、外键级联、读写连接池与迁移 |
+| [docs/04-api-and-frontend-contract.md](./docs/04-api-and-frontend-contract.md) | HTTP API 与双皮肤契约：28 个端点规范、Session/CSRF/双桶限流 |
+| [docs/05-domain-rules-and-invariants.md](./docs/05-domain-rules-and-invariants.md) | 核心业务规则与状态机不变量：保活/换班/均衡/DDNS/账单/事件 40+ 条铁律 |
+| [docs/06-roadmap-and-testing.md](./docs/06-roadmap-and-testing.md) | 实施里程碑（M0–M6）与原版 24 套回归测试映射矩阵 |
+
+---
+
+## 开源许可
+
+本项目采用 [MIT License](./LICENSE) 开源，致谢说明详见 [NOTICE.md](./NOTICE.md)。

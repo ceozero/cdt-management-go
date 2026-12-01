@@ -1,0 +1,32 @@
+# Runtime data & secrets (NEVER commit)
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.key
+.env
+.env.*
+
+# Go build artifacts
+/bin/
+/dist/
+cdt-management
+cdt-management.exe
+*.test
+*.out
+coverage.txt
+
+# Frontend dependencies & build outputs
+web/node_modules/
+web-glass/node_modules/
+web/dist/
+web-glass/dist/
+internal/webui/static/*
+!internal/webui/static/.gitkeep
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
