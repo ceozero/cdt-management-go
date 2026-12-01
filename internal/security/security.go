@@ -117,14 +117,120 @@ func (k *Keyring) MasterKey() ([]byte, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if len(k.key) == 32 {
-		return k.key, nil
+		cp := make([]byte, 32)
+		copy(cp, k.key)
+		return cp, nil
 	}
 	loaded, err := loadOrCreateKey(k.path)
 	if err != nil {
 		return nil, err
 	}
 	k.key = loaded
-	return k.key, nil
+	cp := make([]byte, 32)
+	copy(cp, loaded)
+	return cp, nil
+}
+
+// ReplaceKey atomically replaces the persisted master.key on disk (if path is set) and updates the in-memory key.
+func (k *Keyring) ReplaceKey(newKey []byte) error {
+	if len(newKey) != 32 {
+		return errors.New("master key must be 32 bytes")
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.path != "" {
+		if err := os.MkdirAll(filepath.Dir(k.path), 0o755); err != nil {
+			return err
+		}
+		tmp := k.path + ".tmp"
+		if err := os.WriteFile(tmp, newKey, 0o600); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, k.path); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+		_ = os.Chmod(k.path, 0o600)
+	}
+	cp := make([]byte, 32)
+	copy(cp, newKey)
+	k.key = cp
+	return nil
+}
+
+// BackupEnvelope represents a password-encrypted backup archive.
+type BackupEnvelope struct {
+	Format string `json:"format"`
+	KDF    string `json:"kdf"`
+	Rounds int    `json:"rounds"`
+	Salt   string `json:"salt"`
+	Cipher string `json:"cipher"`
+}
+
+// SealWithPassphrase encrypts arbitrary bytes using PBKDF2-SHA256 (260k rounds) + AES-256-GCM.
+func SealWithPassphrase(plain []byte, passphrase string) ([]byte, error) {
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return nil, err
+	}
+	derived := pbkdf2.Key([]byte(passphrase), salt, PBKDF2Rounds, 32, sha256.New)
+	block, err := aes.NewCipher(derived)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	sealed := gcm.Seal(nonce, nonce, plain, []byte("cdt-backup-v1"))
+	env := BackupEnvelope{
+		Format: "cdt-backup-v1",
+		KDF:    "pbkdf2-sha256",
+		Rounds: PBKDF2Rounds,
+		Salt:   base64.StdEncoding.EncodeToString(salt),
+		Cipher: base64.StdEncoding.EncodeToString(sealed),
+	}
+	return json.Marshal(env)
+}
+
+// OpenWithPassphrase decrypts a BackupEnvelope produced by SealWithPassphrase.
+func OpenWithPassphrase(envelopeJSON []byte, passphrase string) ([]byte, error) {
+	var env BackupEnvelope
+	if err := json.Unmarshal(envelopeJSON, &env); err != nil {
+		return nil, errors.New("备份文件格式无效")
+	}
+	if env.Format != "cdt-backup-v1" || env.KDF != "pbkdf2-sha256" || env.Rounds < 10_000 || env.Rounds > 2_000_000 {
+		return nil, errors.New("不支持的备份文件版本或参数")
+	}
+	salt, err := base64.StdEncoding.DecodeString(env.Salt)
+	if err != nil || len(salt) < 8 {
+		return nil, errors.New("备份盐值无效")
+	}
+	sealed, err := base64.StdEncoding.DecodeString(env.Cipher)
+	if err != nil {
+		return nil, errors.New("备份密文损坏")
+	}
+	derived := pbkdf2.Key([]byte(passphrase), salt, env.Rounds, 32, sha256.New)
+	block, err := aes.NewCipher(derived)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	if len(sealed) < gcm.NonceSize() {
+		return nil, errors.New("备份密文过短")
+	}
+	plain, err := gcm.Open(nil, sealed[:gcm.NonceSize()], sealed[gcm.NonceSize():], []byte("cdt-backup-v1"))
+	if err != nil {
+		return nil, errors.New("备份口令错误或备份文件已损坏")
+	}
+	return plain, nil
 }
 
 func loadOrCreateKey(path string) ([]byte, error) {

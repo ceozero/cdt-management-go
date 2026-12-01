@@ -16,6 +16,7 @@ import {
 import { APIError, SLOW_TIMEOUT_MS, api, del, post } from './api'
 import type {
   BalanceGroup,
+  DnsRecordType,
   InitStatus,
   Keepalive,
   Managed,
@@ -31,6 +32,8 @@ import KeepaliveDialog from './components/KeepaliveDialog'
 import ServersView from './components/ServersView'
 import ShiftView from './components/ShiftView'
 import ServerDialog from './components/ServerDialog'
+import DiscoverDialog from './components/DiscoverDialog'
+import TrafficChartDialog from './components/TrafficChartDialog'
 import BalanceDialog from './components/BalanceDialog'
 import BalanceView from './components/BalanceView'
 import GroupDialog from './components/GroupDialog'
@@ -41,6 +44,7 @@ import { Badge, Modal, OwnerIcon } from './components/ui'
 import { ownerIcon, ownerLabel, ownerTone } from './owners'
 import { syncClock } from './time'
 import { applyTheme, watchSystemTheme } from './theme'
+import { IS_GLASS } from './skin'
 
 type Phase = 'loading' | 'setup' | 'login' | 'ready' | 'fatal'
 type View =
@@ -70,32 +74,18 @@ type NavEntry = {
   label: string
   hint: string
   icon: typeof Gauge
-  /** 归属色只在需要区分的两项上覆盖（保活紫 / 均衡蓝），其余统一品牌绿 */
-  tone?: 'keepalive' | 'balance'
+  tone?: 'data' | 'shift' | 'keepalive' | 'balance'
 }
 
-/**
- * 侧栏分两段，中间一条线断开。
- *
- * 上段是三个「看数据」的页面，彼此平级、互不隶属 —— 以前把「实例管理」缩进挂在
- * 「概览」下面，读起来像是概览里的一个标签页，其实它是独立页面。
- *
- * 下段是「托管方式」：三种自动化流程，一台实例一次只能归其中一个管。
- * 没归属的机器不再单开一页 —— 它在「实例管理」里用顶部的归属选择筛出来，
- * 省得为了看一眼闲散机器就在两页之间来回跳。
- *
- * 每行都带一句副标题（鼠标停留可见）。只看「联合换班」四个字，第一次装的人
- * 判断不出它是按时段轮换几台机器；一句 11px 的说明比排得再整齐都管用。
- */
 const NAV_PAGES: NavEntry[] = [
-  { key: 'dashboard', label: '运行概览', hint: '运行状态与事件', icon: Gauge },
-  { key: 'servers', label: '实例管理', hint: '全部实例与流量', icon: ServerIcon },
-  { key: 'dns', label: 'DNS解析', hint: '解析记录与绑定', icon: Globe2 },
+  { key: 'dashboard', label: '运行概览', hint: '运行状态与事件', icon: Gauge, tone: IS_GLASS ? 'data' : undefined },
+  { key: 'servers', label: '实例管理', hint: '全部实例与流量', icon: ServerIcon, tone: IS_GLASS ? 'data' : undefined },
+  { key: 'dns', label: 'DNS解析', hint: '解析记录与绑定', icon: Globe2, tone: IS_GLASS ? 'data' : undefined },
 ]
 
 const NAV_MODES: NavEntry[] = [
   { key: 'keepalive', label: '单机保活', hint: '一台常驻在线', icon: HeartPulse, tone: 'keepalive' },
-  { key: 'shift', label: '联合换班', hint: '多台按时段轮换', icon: Repeat },
+  { key: 'shift', label: '联合换班', hint: '多台按时段轮换', icon: Repeat, tone: IS_GLASS ? 'shift' : undefined },
   { key: 'balance', label: '流量均衡', hint: '多台按月摊流量', icon: Scale, tone: 'balance' },
 ]
 
@@ -170,6 +160,9 @@ export default function App() {
   const [toasts, setToasts] = useState<Toast[]>([])
   const [busyServer, setBusyServer] = useState<number | null>(null)
   const [billingServer, setBillingServer] = useState<number | null>(null)
+  const [probingServer, setProbingServer] = useState<number | null>(null)
+  const [discoverOpen, setDiscoverOpen] = useState(false)
+  const [trafficServer, setTrafficServer] = useState<Server | null>(null)
   const [busyGroup, setBusyGroup] = useState<number | null>(null)
   const [serverDialog, setServerDialog] = useState<{ open: boolean; server: Server | null }>({
     open: false,
@@ -258,9 +251,9 @@ export default function App() {
   // 外观：主题是后端存的设置，不是浏览器偏好。登录页 / 引导页固定浅色，
   // 登录进来拿到 settings 之后才切到用户选的那一档。
   useEffect(() => {
+    if (phase === 'loading') return
     const mode = phase === 'ready' ? settings?.theme : 'light'
     applyTheme(mode)
-    // 只有「跟随系统」才订阅系统深浅变化；选死浅色 / 深色时系统怎么变都不动
     if (mode !== 'system') return
     return watchSystemTheme((resolved) => applyTheme(resolved))
   }, [phase, settings?.theme])
@@ -302,8 +295,8 @@ export default function App() {
       if (polling.current) window.clearInterval(polling.current)
       return
     }
-    polling.current = window.setInterval(() => {
-      // 后端慢于轮询间隔时别再叠一个请求上去，等上一轮回来再说
+
+    const pullOverview = () => {
       if (pollingBusy.current) return
       pollingBusy.current = true
       void api<Overview>('/api/v1/overview')
@@ -323,9 +316,43 @@ export default function App() {
         .finally(() => {
           pollingBusy.current = false
         })
+    }
+
+    polling.current = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return
+      pullOverview()
     }, REFRESH_MS)
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        pullOverview()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+
+    let es: EventSource | null = null
+    let sseTimer = 0
+    if (typeof EventSource !== 'undefined') {
+      try {
+        es = new EventSource('/api/v1/events/stream')
+        es.addEventListener('change', () => {
+          if (document.visibilityState === 'hidden') return
+          if (sseTimer) return
+          sseTimer = window.setTimeout(() => {
+            sseTimer = 0
+            pullOverview()
+          }, 150)
+        })
+      } catch {
+        es = null
+      }
+    }
+
     return () => {
       if (polling.current) window.clearInterval(polling.current)
+      if (sseTimer) window.clearTimeout(sseTimer)
+      document.removeEventListener('visibilitychange', onVisibility)
+      if (es) es.close()
     }
   }, [phase])
 
@@ -396,6 +423,24 @@ export default function App() {
       toast(error instanceof Error ? error.message : '刷新失败', 'error')
     } finally {
       setBusyServer(null)
+    }
+  }
+
+  async function probeServer(server: Server) {
+    setProbingServer(server.id)
+    try {
+      const res = await post<{ ok: boolean; status: string; detail: string }>(
+        `/api/v1/servers/${server.id}/probe`,
+      )
+      await loadAll()
+      toast(
+        res.ok ? `探活正常：${res.detail}` : `探活失败：${res.detail}`,
+        res.ok ? 'success' : 'error',
+      )
+    } catch (error) {
+      toast(error instanceof Error ? error.message : '探活失败', 'error')
+    } finally {
+      setProbingServer(null)
     }
   }
 
@@ -628,15 +673,35 @@ export default function App() {
   }
 
   /** 返回 true 表示加成功了，DNS 页据此收起输入框 */
-  async function addDnsRecord(name: string): Promise<boolean> {
+  async function addDnsRecord(name: string, recordType: DnsRecordType = 'A'): Promise<boolean> {
     try {
-      await post('/api/v1/dns/records', { record: name })
+      await post('/api/v1/dns/records', { record: name, record_type: recordType })
       await loadAll()
       toast(`已添加 ${name}`, 'success')
       return true
     } catch (error) {
       toast(error instanceof Error ? error.message : '添加失败', 'error')
       return false
+    }
+  }
+
+  async function changeDnsRecordType(record: string, recordType: DnsRecordType) {
+    setBusyDns(record)
+    try {
+      await post(
+        `/api/v1/dns/records/${encodeURIComponent(record)}/type`,
+        { record_type: recordType },
+        SLOW_TIMEOUT_MS,
+      )
+      await loadAll()
+      toast(
+        `${record} 已切换为 ${recordType === 'DUAL' ? '双栈 A+AAAA' : recordType} 记录`,
+        'success',
+      )
+    } catch (error) {
+      toast(error instanceof Error ? error.message : '切换记录类型失败', 'error')
+    } finally {
+      setBusyDns(null)
     }
   }
 
@@ -891,10 +956,14 @@ export default function App() {
             owners={owners}
             busyId={busyServer}
             billingId={billingServer}
+            probingId={probingServer}
             onAdd={() => setServerDialog({ open: true, server: null })}
+            onDiscover={() => setDiscoverOpen(true)}
             onEdit={(server) => setServerDialog({ open: true, server })}
             onDelete={deleteServer}
             onRefresh={(server) => refreshServer(server.id)}
+            onOpenTraffic={(server) => setTrafficServer(server)}
+            onProbe={probeServer}
             onAction={(server, action) => serverAction(server.id, action)}
             onBilling={serverBilling}
             onReorder={reorderServers}
@@ -922,6 +991,7 @@ export default function App() {
             onSync={syncDns}
             onSyncAll={syncAllDns}
             onAddRecord={addDnsRecord}
+            onChangeRecordType={changeDnsRecordType}
             onRemoveRecord={removeDnsRecord}
             onReorder={reorderDns}
             onOpenSettings={() => goTo('settings')}
@@ -943,10 +1013,15 @@ export default function App() {
             alignItems: 'center',
             gap: 10,
             fontSize: 12,
-            color: 'var(--muted-soft)',
+            color: IS_GLASS ? 'var(--muted)' : 'var(--muted-soft)',
           }}
         >
-          <button className="btn ghost sm" onClick={reconcile} disabled={reconciling}>
+          <button
+            className="btn ghost sm"
+            style={IS_GLASS ? { color: 'var(--ink)' } : undefined}
+            onClick={reconcile}
+            disabled={reconciling}
+          >
             {reconciling ? <LoaderCircle size={12} className="spin" /> : <RefreshCw size={12} />} 立即同步
           </button>
           {stale && (
@@ -969,12 +1044,31 @@ export default function App() {
       {serverDialog.open && (
         <ServerDialog
           server={serverDialog.server}
+          existingServers={overview.servers}
           defaultThresholdPercent={Number(settings.traffic_threshold_pct) || 90}
           onClose={() => setServerDialog({ open: false, server: null })}
           onSaved={(message) => {
             setServerDialog({ open: false, server: null })
             void refreshAfterSave(message)
           }}
+        />
+      )}
+
+      {discoverOpen && (
+        <DiscoverDialog
+          existingServers={overview.servers}
+          onClose={() => setDiscoverOpen(false)}
+          onImported={(message) => {
+            setDiscoverOpen(false)
+            void refreshAfterSave(message)
+          }}
+        />
+      )}
+
+      {trafficServer && (
+        <TrafficChartDialog
+          server={trafficServer}
+          onClose={() => setTrafficServer(null)}
         />
       )}
 

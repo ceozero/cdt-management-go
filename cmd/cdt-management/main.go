@@ -65,15 +65,15 @@ func main() {
 
 	sched := scheduler.New(coord)
 	sched.Start(ctx)
-	defer sched.Stop()
 
 	apiServer := server.New(cfg, st, keyring, coord, clk)
+	apiServer.OnWake = sched.TriggerWake
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr(),
 		Handler:           apiServer,
 		ReadHeaderTimeout: 15 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      120 * time.Second,
+		WriteTimeout:      0, // 0 allows long-lived SSE /api/v1/events/stream connections
 		IdleTimeout:       60 * time.Second,
 	}
 
@@ -89,11 +89,15 @@ func main() {
 	select {
 	case err := <-srvErrCh:
 		log.Printf("ERROR [http] HTTP 监听异常退出: %v", err)
+		apiServer.CloseStreams()
+		sched.Stop()
 	case <-ctx.Done():
 		log.Printf("INFO [main] 收到退出信号，正在优雅关闭服务...")
+		apiServer.CloseStreams()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutCtx)
+		sched.Stop()
 	}
 }
 

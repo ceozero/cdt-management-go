@@ -55,6 +55,28 @@ func NormalizeStopMode(raw string) string {
 	return "StopCharging"
 }
 
+func NormalizeHealthMode(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "tcp", "http":
+		return s
+	default:
+		return ""
+	}
+}
+
+func NormalizeDNSRecordType(raw string) string {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	switch s {
+	case "AAAA":
+		return "AAAA"
+	case "DUAL":
+		return "DUAL"
+	default:
+		return "A"
+	}
+}
+
 func IsHHMM(val string) bool {
 	parts := strings.Split(strings.TrimSpace(val), ":")
 	if len(parts) != 2 {
@@ -76,47 +98,59 @@ func FiniteGB(val float64, fallback float64) float64 {
 }
 
 type Server struct {
-	ID               int64
-	Label            string
-	AccessKeyID      string
-	AccessKeySecret  string // populated only when decryptSecret=true
-	AccessKeyMasked  string // populated when decryptSecret=false
-	SecretConfigured bool
-	RegionID         string
-	Site             string
-	InstanceID       string
-	QuotaGB          float64
-	ThresholdGB      float64
-	Remark           string
-	TrafficUsed      *float64
-	InstanceStatus   string
-	StopMode         string
-	StoppedMode      string
-	PublicIP         string
-	TrafficCheckedAt int64
-	StatusCheckedAt  int64
-	MonthlyCost      *float64
-	BalanceAmount    *float64
-	BillingCurrency  string
-	BillingCycle     string
-	BillingUpdatedAt int64
-	BillingError     string
-	CreatedAt        int64
-	SortOrder        int64
+	ID                int64
+	Label             string
+	AccessKeyID       string
+	AccessKeySecret   string // populated only when decryptSecret=true
+	AccessKeyMasked   string // populated when decryptSecret=false
+	SecretConfigured  bool
+	RegionID          string
+	Site              string
+	InstanceID        string
+	QuotaGB           float64
+	ThresholdGB       float64
+	Remark            string
+	TrafficUsed       *float64
+	InstanceStatus    string
+	StopMode          string
+	StoppedMode       string
+	PublicIP          string
+	IPv6Addr          string
+	TrafficCheckedAt  int64
+	StatusCheckedAt   int64
+	MonthlyCost       *float64
+	BalanceAmount     *float64
+	BillingCurrency   string
+	BillingCycle      string
+	BillingUpdatedAt  int64
+	BillingError      string
+	MaxMonthlyCost    float64
+	HealthCheckMode   string
+	HealthCheckTarget string
+	HealthStatus      string
+	HealthFailStreak  int
+	HealthCheckedAt   int64
+	HealthDetail      string
+	SpotReclaimAt     int64
+	CreatedAt         int64
+	SortOrder         int64
 }
 
 type ServerUpsertInput struct {
-	ID              int64
-	Label           string
-	AccessKeyID     string
-	AccessKeySecret string
-	RegionID        string
-	Site            *string
-	InstanceID      string
-	QuotaGB         *float64
-	ThresholdGB     *float64
-	Remark          string
-	StopMode        *string
+	ID                int64
+	Label             string
+	AccessKeyID       string
+	AccessKeySecret   string
+	RegionID          string
+	Site              *string
+	InstanceID        string
+	QuotaGB           *float64
+	ThresholdGB       *float64
+	Remark            string
+	StopMode          *string
+	MaxMonthlyCost    *float64
+	HealthCheckMode   *string
+	HealthCheckTarget *string
 }
 
 type Keepalive struct {
@@ -288,9 +322,11 @@ type BalanceState struct {
 
 type DNSRecord struct {
 	Record     string
+	RecordType string
 	TargetKind string
 	TargetID   int64
 	LastIP     string
+	LastIPv6   string
 	LastStatus string
 	LastAt     int64
 	UpdatedAt  int64

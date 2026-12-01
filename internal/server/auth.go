@@ -88,19 +88,29 @@ func newLoginRateLimiter(clk clock.Clock) *loginRateLimiter {
 	}
 }
 
-func clientKeys(r *http.Request) []string {
+func peerHost(r *http.Request) string {
+	if r == nil {
+		return "unknown"
+	}
 	peer := r.RemoteAddr
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
 		peer = host
 	}
 	if peer == "" {
-		peer = "unknown"
+		return "unknown"
 	}
+	return peer
+}
+
+func (s *Server) clientKeys(r *http.Request) []string {
+	peer := peerHost(r)
 	keys := []string{peer}
-	xff := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0])
-	if xff != "" && xff != peer {
-		if _, err := netip.ParseAddr(xff); err == nil {
-			keys = append(keys, xff)
+	if s.Cfg.IsTrustedProxy(peer) {
+		xff := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0])
+		if xff != "" && xff != peer {
+			if _, err := netip.ParseAddr(xff); err == nil {
+				keys = append(keys, xff)
+			}
 		}
 	}
 	return keys
@@ -234,14 +244,17 @@ func requireCSRF(r *http.Request) error {
 	return nil
 }
 
-func isSecureRequest(r *http.Request) bool {
+func (s *Server) isSecureRequest(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
 	if r.TLS != nil {
 		return true
 	}
-	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	if s.Cfg.IsTrustedProxy(peerHost(r)) {
+		return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	}
+	return false
 }
 
 func (s *Server) attachSessionCookies(w http.ResponseWriter, r *http.Request, username string, epochOverride *int64) error {
@@ -257,7 +270,7 @@ func (s *Server) attachSessionCookies(w http.ResponseWriter, r *http.Request, us
 	if err != nil {
 		return err
 	}
-	sec := isSecureRequest(r)
+	sec := s.isSecureRequest(r)
 	http.SetCookie(w, &http.Cookie{
 		Name:     config.SessionCookie,
 		Value:    tok,

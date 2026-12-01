@@ -14,15 +14,23 @@ import {
 import type {
   BalanceGroup,
   DnsRecord,
+  DnsRecordType,
   DnsState,
   Keepalive,
   Managed,
   Server,
   ShiftGroup,
 } from '../types'
+import { IS_GLASS } from '../skin'
 import { timeAgo } from '../time'
 import { ownerIcon, type OwnerKind } from '../owners'
-import { Badge, Empty, OwnerIcon, type Tone } from './ui'
+import { Badge, Empty, OwnerIcon, Segmented, type Tone } from './ui'
+
+const RECORD_TYPE_OPTIONS: { value: DnsRecordType; label: string }[] = [
+  { value: 'A', label: 'A（IPv4）' },
+  { value: 'AAAA', label: 'AAAA（IPv6）' },
+  { value: 'DUAL', label: '双栈 A+AAAA' },
+]
 
 type Props = {
   dns: DnsState
@@ -37,7 +45,8 @@ type Props = {
   onBind: (record: string, kind: string, id: number) => void
   onSync: (record: string) => void
   onSyncAll: () => void
-  onAddRecord: (name: string) => Promise<boolean>
+  onAddRecord: (name: string, recordType: DnsRecordType) => Promise<boolean>
+  onChangeRecordType: (record: string, recordType: DnsRecordType) => void
   onRemoveRecord: (record: string) => void
   onReorder: (ordered: string[]) => void
   onOpenSettings: () => void
@@ -46,7 +55,7 @@ type Props = {
 const STATE_META: Record<DnsRecord['state'], { tone: Tone; text: string }> = {
   unbound: { tone: 'gray', text: '未绑定' },
   idle: { tone: 'amber', text: '目标未运行' },
-  pending: { tone: 'blue', text: '待同步' },
+  pending: { tone: IS_GLASS ? 'amber' : 'blue', text: '待同步' },
   synced: { tone: 'green', text: '已同步' },
   error: { tone: 'red', text: '同步失败' },
 }
@@ -241,12 +250,14 @@ export default function DNSView({
   onSync,
   onSyncAll,
   onAddRecord,
+  onChangeRecordType,
   onRemoveRecord,
   onReorder,
   onOpenSettings,
 }: Props) {
   const [adding, setAdding] = useState(false)
   const [draft, setDraft] = useState('')
+  const [draftType, setDraftType] = useState<DnsRecordType>('A')
   const [saving, setSaving] = useState(false)
   // 拖拽排序：记录当前被拖的记录名与悬停目标，用于视觉反馈与松手换位
   const [dragRecord, setDragRecord] = useState<string | null>(null)
@@ -331,10 +342,11 @@ export default function DNSView({
     const name = draft.trim()
     if (!name) return
     setSaving(true)
-    const ok = await onAddRecord(name)
+    const ok = await onAddRecord(name, draftType)
     setSaving(false)
     if (ok) {
       setDraft('')
+      setDraftType('A')
       setAdding(false)
     }
   }
@@ -386,8 +398,8 @@ export default function DNSView({
       )}
 
       {adding && (
-        <div className="card card-pad dns-add">
-          <div className="field" style={{ flex: 1 }}>
+        <div className="card card-pad dns-add" style={{ flexWrap: 'wrap' }}>
+          <div className="field" style={{ flex: '1 1 240px' }}>
             <label htmlFor="newRecord">新记录名</label>
             <input
               id="newRecord"
@@ -402,8 +414,12 @@ export default function DNSView({
               placeholder="cdt-b.example.com"
             />
             <div className="hint">
-              必须是在 Cloudflare 里已经存在的 A 记录；Zone ID 留空时会按根域自动反查。
+              支持 A（IPv4）、AAAA（IPv6）与双栈自动同步；Cloudflare 尚无该记录时会自动创建，Zone ID 留空按根域反查。
             </div>
+          </div>
+          <div className="field" style={{ flex: '0 0 auto' }}>
+            <label>记录类型</label>
+            <Segmented value={draftType} options={RECORD_TYPE_OPTIONS} onChange={setDraftType} />
           </div>
           <div className="dns-add-actions">
             <button className="btn" onClick={() => setAdding(false)} disabled={saving}>
@@ -466,6 +482,31 @@ export default function DNSView({
                   <GripVertical size={13} className="drag-handle" aria-hidden />
                   <Globe2 size={15} style={{ color: 'var(--accent)', flex: 'none' }} />
                   <code className="dns-name">{record.record}</code>
+                  <select
+                    aria-label="记录类型"
+                    className="select"
+                    style={{
+                      width: 'auto',
+                      height: 24,
+                      padding: '0 22px 0 8px',
+                      fontSize: 11,
+                      fontWeight: 600,
+                      flex: 'none',
+                    }}
+                    value={record.record_type ?? 'A'}
+                    disabled={working}
+                    onDragStart={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                    }}
+                    onChange={(e) =>
+                      onChangeRecordType(record.record, e.target.value as DnsRecordType)
+                    }
+                  >
+                    <option value="A">A</option>
+                    <option value="AAAA">AAAA</option>
+                    <option value="DUAL">双栈 A+AAAA</option>
+                  </select>
                   <Badge tone={meta.tone} dot>
                     {meta.text}
                   </Badge>
@@ -506,26 +547,16 @@ export default function DNSView({
                 <div className="dns-meta">
                   {target ? (
                     <span className="dns-target">
-                      {/* 图标和实例管理说同一件事：换班组=品牌绿、均衡组=蓝、保活=紫，
-                          没归属的机器（闲散手动）=手掌，颜色跟这行文字一样是中性灰。
-                          颜色由全局 .owner-icon-* 那四条给，组件本身只挑图标。 */}
                       <OwnerIcon
                         kind={
                           target.kind === 'group'
                             ? 'shift'
                             : target.kind === 'balance'
                               ? 'balance'
-                              : /* 单台机器看它的真实归属：编在组里就是组的颜色，
-                                   没归属就是手掌（ownerIcon 对空值返回 'free'） */
-                                ownerIcon(owners.get(target.id))
+                              : ownerIcon(owners.get(target.id))
                         }
                         size={11}
                       />
-                      {/* 名字单独包一层：这一层负责省略号截断。以前名字是裸文本节点，
-                          截断不了，只能整行换行，同排卡片就一高一低。
-                          这里不再放「运行中 / 未运行」胶囊：卡片第一行的状态徽标
-                          （未绑定 / 目标未运行 / 待同步 / 已同步 / 同步失败）已经说清了
-                          目标在不在，同一个信息写两遍反而抢这一行的位置。 */}
                       <span className="dns-target-text">
                         {target.kind === 'group'
                           ? `换班组「${target.label}」`
@@ -541,13 +572,29 @@ export default function DNSView({
                     <span className="dns-target muted">没绑任何机器，同步时直接跳过</span>
                   )}
 
-                  <span className="dns-ip">
+                  <span className="dns-ip" style={{ flexWrap: 'wrap' }}>
                     解析到
-                    <code>{record.last_ip || '—'}</code>
-                    {record.desired_ip && record.desired_ip !== record.last_ip && (
+                    {(record.record_type ?? 'A') !== 'AAAA' && (
                       <>
-                        <ArrowRight size={11} />
-                        <code className="want">{record.desired_ip}</code>
+                        <code>{record.last_ip || '—'}</code>
+                        {record.desired_ip && record.desired_ip !== record.last_ip && (
+                          <>
+                            <ArrowRight size={11} />
+                            <code className="want">{record.desired_ip}</code>
+                          </>
+                        )}
+                      </>
+                    )}
+                    {((record.record_type ?? 'A') === 'AAAA' ||
+                      (record.record_type ?? 'A') === 'DUAL') && (
+                      <>
+                        <code>{record.last_ipv6 || '无IPv6'}</code>
+                        {record.desired_ipv6 && record.desired_ipv6 !== record.last_ipv6 && (
+                          <>
+                            <ArrowRight size={11} />
+                            <code className="want">{record.desired_ipv6}</code>
+                          </>
+                        )}
                       </>
                     )}
                   </span>

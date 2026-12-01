@@ -53,17 +53,21 @@ type DNSTargetDTO struct {
 	Status  string `json:"status"`
 	Running bool   `json:"running"`
 	IP      string `json:"ip"`
+	IPv6    string `json:"ipv6,omitempty"`
 	Duty    string `json:"duty,omitempty"`
 }
 
 type DNSRecordDTO struct {
-	Record     string        `json:"record"`
-	Target     *DNSTargetDTO `json:"target"`
-	LastIP     string        `json:"last_ip"`
-	LastStatus string        `json:"last_status"`
-	LastAt     int64         `json:"last_at"`
-	DesiredIP  string        `json:"desired_ip"`
-	State      string        `json:"state"`
+	Record      string        `json:"record"`
+	RecordType  string        `json:"record_type"`
+	Target      *DNSTargetDTO `json:"target"`
+	LastIP      string        `json:"last_ip"`
+	LastIPv6    string        `json:"last_ipv6"`
+	LastStatus  string        `json:"last_status"`
+	LastAt      int64         `json:"last_at"`
+	DesiredIP   string        `json:"desired_ip"`
+	DesiredIPv6 string        `json:"desired_ipv6"`
+	State       string        `json:"state"`
 }
 
 type DNSSnapshotDTO struct {
@@ -100,12 +104,42 @@ func DesiredIP(target *DNSTargetDTO) string {
 	return ""
 }
 
+func DesiredIPv6(target *DNSTargetDTO) string {
+	if target == nil || !target.Running {
+		return ""
+	}
+	ip6 := strings.TrimSpace(target.IPv6)
+	if cloudflare.IsPublicIPv6(ip6) {
+		return ip6
+	}
+	return ""
+}
+
 func DNSStateOf(row store.DNSRecord, target *DNSTargetDTO) string {
 	if target == nil {
 		return DNSStateUnbound
 	}
-	live := DesiredIP(target)
-	if live == "" {
+	rt := store.NormalizeDNSRecordType(row.RecordType)
+	live4 := DesiredIP(target)
+	live6 := DesiredIPv6(target)
+
+	var needed bool
+	var matched bool
+	switch rt {
+	case "AAAA":
+		needed = live6 != ""
+		matched = needed && row.LastIPv6 == live6
+	case "DUAL":
+		needed = live4 != "" || live6 != ""
+		m4 := live4 == "" || row.LastIP == live4
+		m6 := live6 == "" || row.LastIPv6 == live6
+		matched = needed && m4 && m6
+	default:
+		needed = live4 != ""
+		matched = needed && row.LastIP == live4
+	}
+
+	if !needed {
 		if target.Running || IsTransientStatus(target.Status) {
 			return DNSStatePending
 		}
@@ -114,7 +148,7 @@ func DNSStateOf(row store.DNSRecord, target *DNSTargetDTO) string {
 	if IsDNSFailure(row.LastStatus) {
 		return DNSStateError
 	}
-	if row.LastIP == live && strings.HasPrefix(row.LastStatus, "✅") {
+	if matched && strings.HasPrefix(row.LastStatus, "✅") {
 		return DNSStateSynced
 	}
 	return DNSStatePending
@@ -233,6 +267,10 @@ func (c *Coordinator) SyncDNSRegistry(cfg map[string]string) {
 }
 
 func (c *Coordinator) AddDNSRecord(rawName string, cfg map[string]string) (string, error) {
+	return c.AddDNSRecordWithType(rawName, "A", cfg)
+}
+
+func (c *Coordinator) AddDNSRecordWithType(rawName, recordType string, cfg map[string]string) (string, error) {
 	name := strings.TrimSpace(rawName)
 	if name == "" {
 		return "", store.Validationf("域名不能为空")
@@ -270,9 +308,11 @@ func (c *Coordinator) AddDNSRecord(rawName string, cfg map[string]string) (strin
 	}); err != nil {
 		return "", err
 	}
-	if err := c.Store.EnsureDNSRecord(name); err != nil {
+	rt := store.NormalizeDNSRecordType(recordType)
+	if err := c.Store.EnsureDNSRecordWithType(name, rt); err != nil {
 		return "", err
 	}
+	_ = c.Store.SetDNSRecordType(name, rt)
 	return name, nil
 }
 
@@ -357,6 +397,7 @@ func (c *Coordinator) DNSTargetInfo(kind string, targetID int64, servers map[int
 			Status:  st,
 			Running: srv.InstanceStatus == "Running",
 			IP:      strings.TrimSpace(srv.PublicIP),
+			IPv6:    strings.TrimSpace(srv.IPv6Addr),
 		}
 
 	case DNSTargetGroup:
@@ -371,6 +412,7 @@ func (c *Coordinator) DNSTargetInfo(kind string, targetID int64, servers map[int
 		runner := c.groupRunner(targetID, nowTS, servers)
 		st := "Unknown"
 		ip := ""
+		ip6 := ""
 		duty := ""
 		running := false
 		if runner != nil {
@@ -379,6 +421,7 @@ func (c *Coordinator) DNSTargetInfo(kind string, targetID int64, servers map[int
 			}
 			running = runner.InstanceStatus == "Running"
 			ip = strings.TrimSpace(runner.PublicIP)
+			ip6 = strings.TrimSpace(runner.IPv6Addr)
 			duty = runner.Label
 		}
 		return &DNSTargetDTO{
@@ -388,6 +431,7 @@ func (c *Coordinator) DNSTargetInfo(kind string, targetID int64, servers map[int
 			Status:  st,
 			Running: running,
 			IP:      ip,
+			IPv6:    ip6,
 			Duty:    duty,
 		}
 
@@ -409,6 +453,7 @@ func (c *Coordinator) DNSTargetInfo(kind string, targetID int64, servers map[int
 		}
 		st := "Unknown"
 		ip := ""
+		ip6 := ""
 		duty := ""
 		running := false
 		if runner != nil {
@@ -417,6 +462,7 @@ func (c *Coordinator) DNSTargetInfo(kind string, targetID int64, servers map[int
 			}
 			running = runner.InstanceStatus == "Running"
 			ip = strings.TrimSpace(runner.PublicIP)
+			ip6 = strings.TrimSpace(runner.IPv6Addr)
 			duty = runner.Label
 		}
 		return &DNSTargetDTO{
@@ -426,6 +472,7 @@ func (c *Coordinator) DNSTargetInfo(kind string, targetID int64, servers map[int
 			Status:  st,
 			Running: running,
 			IP:      ip,
+			IPv6:    ip6,
 			Duty:    duty,
 		}
 	}
@@ -442,52 +489,121 @@ func (c *Coordinator) SyncDNSRecord(record string, cfg map[string]string, ipOver
 		return cloudflare.Result{Status: DNSStatusUnbound, Detail: record + " 不在记录名列表里"}
 	}
 
-	if ipOverride != nil && strings.TrimSpace(*ipOverride) == "" {
-		return cloudflare.Result{Status: DNSStatusNoIP, Detail: "实例还没有可用的公网 IP"}
-	}
+	rt := store.NormalizeDNSRecordType(row.RecordType)
+	var ip4, ip6 string
+	var target *DNSTargetDTO
 
-	var ip string
 	if ipOverride != nil {
-		ip = strings.TrimSpace(*ipOverride)
+		ov := strings.TrimSpace(*ipOverride)
+		if ov == "" {
+			return cloudflare.Result{Status: DNSStatusNoIP, Detail: "实例还没有可用的公网 IP"}
+		}
+		if cloudflare.IsPublicIPv6(ov) {
+			ip6 = ov
+		} else {
+			ip4 = ov
+		}
+		if rt == "DUAL" && ip6 == "" {
+			target = c.DNSTargetInfo(row.TargetKind, row.TargetID, nil, c.Clk.UnixFloat())
+			ip6 = DesiredIPv6(target)
+		}
 	} else {
-		target := c.DNSTargetInfo(row.TargetKind, row.TargetID, nil, c.Clk.UnixFloat())
+		target = c.DNSTargetInfo(row.TargetKind, row.TargetID, nil, c.Clk.UnixFloat())
 		if target == nil {
-			_ = c.Store.SetDNSState(record, row.LastIP, DNSStatusUnbound, nil)
+			_ = c.Store.SetDNSStateFull(record, row.LastIP, row.LastIPv6, DNSStatusUnbound, nil)
 			return cloudflare.Result{Status: DNSStatusUnbound, Detail: record + " 还没绑定"}
 		}
-		ip = DesiredIP(target)
-		if ip == "" {
-			st := DNSStatusIdle
-			if target.Running {
-				st = DNSStatusNoIP
-			}
-			_ = c.Store.SetDNSState(record, row.LastIP, st, nil)
-			return cloudflare.Result{Status: st, Detail: target.Label + " 没有可用的公网 IP"}
-		}
+		ip4 = DesiredIP(target)
+		ip6 = DesiredIPv6(target)
 	}
 
-	scoped := make(map[string]string, len(cfg)+2)
+	scoped := make(map[string]string, len(cfg)+3)
 	for k, v := range cfg {
 		scoped[k] = v
 	}
 	scoped["ddns_last_ip"] = row.LastIP
+	scoped["ddns_last_ipv6"] = row.LastIPv6
 	scoped["ddns_last_status"] = row.LastStatus
 
-	res := c.DDNS.Sync(ip, scoped, record, force, verify)
+	var res cloudflare.Result
+	nextIP4 := row.LastIP
+	nextIP6 := row.LastIPv6
+
+	switch rt {
+	case "AAAA":
+		if ip6 == "" {
+			st := DNSStatusIdle
+			if target != nil && target.Running {
+				st = "⚠️ 目标没有公网 IPv6"
+			}
+			_ = c.Store.SetDNSStateFull(record, row.LastIP, row.LastIPv6, st, nil)
+			return cloudflare.Result{Status: st, Detail: "实例没有可用的公网 IPv6"}
+		}
+		res = c.DDNS.SyncRecordType(ip6, scoped, record, "AAAA", force, verify)
+		if res.Status == cloudflare.StatusSynced || res.Status == cloudflare.StatusUnchanged {
+			nextIP6 = ip6
+		}
+	case "DUAL":
+		if ip4 == "" && ip6 == "" {
+			st := DNSStatusIdle
+			if target != nil && target.Running {
+				st = DNSStatusNoIP
+			}
+			_ = c.Store.SetDNSStateFull(record, row.LastIP, row.LastIPv6, st, nil)
+			return cloudflare.Result{Status: st, Detail: "没有可用的公网 IPv4/IPv6"}
+		}
+		if ip4 != "" {
+			res4 := c.DDNS.SyncRecordType(ip4, scoped, record, "A", force, verify)
+			res = res4
+			if res4.Status == cloudflare.StatusSynced || res4.Status == cloudflare.StatusUnchanged {
+				nextIP4 = ip4
+			}
+		}
+		if ip6 != "" {
+			res6 := c.DDNS.SyncRecordType(ip6, scoped, record, "AAAA", force, verify)
+			if res6.Status == cloudflare.StatusSynced || res6.Status == cloudflare.StatusUnchanged {
+				nextIP6 = ip6
+			}
+			if ip4 == "" {
+				res = res6
+			} else if res.Status == cloudflare.StatusSynced || res.Status == cloudflare.StatusUnchanged {
+				if res6.Status != cloudflare.StatusSynced && res6.Status != cloudflare.StatusUnchanged {
+					res = res6
+				} else if res6.Changed {
+					res.Changed = true
+					res.Detail = fmt.Sprintf("A=%s / AAAA=%s", nextIP4, nextIP6)
+				}
+			}
+		}
+	default:
+		if ip4 == "" {
+			st := DNSStatusIdle
+			if target != nil && target.Running {
+				st = DNSStatusNoIP
+			}
+			_ = c.Store.SetDNSStateFull(record, row.LastIP, row.LastIPv6, st, nil)
+			return cloudflare.Result{Status: st, Detail: "没有可用的公网 IP"}
+		}
+		res = c.DDNS.SyncRecordType(ip4, scoped, record, "A", force, verify)
+		if res.Status == cloudflare.StatusSynced || res.Status == cloudflare.StatusUnchanged {
+			nextIP4 = ip4
+		}
+	}
+
 	if res.Status == cloudflare.StatusSynced || res.Status == cloudflare.StatusUnchanged {
-		unchanged := row.LastIP == ip && row.LastStatus == res.Status
+		unchanged := row.LastIP == nextIP4 && row.LastIPv6 == nextIP6 && row.LastStatus == res.Status
 		if force || !unchanged {
 			var keepAt *int64
 			if verify && !force && !res.Changed && row.LastAt > 0 {
 				v := row.LastAt
 				keepAt = &v
 			}
-			_ = c.Store.SetDNSState(record, ip, res.Status, keepAt)
+			_ = c.Store.SetDNSStateFull(record, nextIP4, nextIP6, res.Status, keepAt)
 		}
 		c.Store.ClearFlagsPrefix(fmt.Sprintf("dns_fail:%s:", record))
 	} else {
 		prevAt := row.LastAt
-		_ = c.Store.SetDNSState(record, row.LastIP, res.Status, &prevAt)
+		_ = c.Store.SetDNSStateFull(record, row.LastIP, row.LastIPv6, res.Status, &prevAt)
 	}
 	return res
 }
@@ -582,11 +698,16 @@ func (c *Coordinator) ReconcileDNS(cfg map[string]string, force bool) []map[stri
 		if target == nil {
 			continue
 		}
-		live := DesiredIP(target)
-		if live == "" {
+		if DNSStateOf(row, target) == DNSStateSynced && !force {
 			continue
 		}
-		if !force && live == row.LastIP && strings.HasPrefix(row.LastStatus, "✅") {
+		live := DesiredIP(target)
+		if store.NormalizeDNSRecordType(row.RecordType) == "AAAA" {
+			live = DesiredIPv6(target)
+		} else if store.NormalizeDNSRecordType(row.RecordType) == "DUAL" && live == "" {
+			live = DesiredIPv6(target)
+		}
+		if live == "" {
 			continue
 		}
 		retryKey := fmt.Sprintf("dns_retry:%s", row.Record)
@@ -600,7 +721,10 @@ func (c *Coordinator) ReconcileDNS(cfg map[string]string, force bool) []map[stri
 		}
 
 		previous := row.LastIP
-		res := c.SyncDNSRecord(row.Record, cfg, &live, force, false)
+		if store.NormalizeDNSRecordType(row.RecordType) == "AAAA" {
+			previous = row.LastIPv6
+		}
+		res := c.SyncDNSRecord(row.Record, cfg, nil, force, false)
 		results = append(results, map[string]any{
 			"record": row.Record,
 			"target": target.Label,
@@ -738,13 +862,16 @@ func (c *Coordinator) DNSSnapshot(cfg map[string]string, nowTS float64) DNSSnaps
 	for _, r := range rows {
 		target := c.DNSTargetInfo(r.TargetKind, r.TargetID, servers, nowTS)
 		records = append(records, DNSRecordDTO{
-			Record:     r.Record,
-			Target:     target,
-			LastIP:     r.LastIP,
-			LastStatus: r.LastStatus,
-			LastAt:     r.LastAt,
-			DesiredIP:  DesiredIP(target),
-			State:      DNSStateOf(r, target),
+			Record:      r.Record,
+			RecordType:  store.NormalizeDNSRecordType(r.RecordType),
+			Target:      target,
+			LastIP:      r.LastIP,
+			LastIPv6:    r.LastIPv6,
+			LastStatus:  r.LastStatus,
+			LastAt:      r.LastAt,
+			DesiredIP:   DesiredIP(target),
+			DesiredIPv6: DesiredIPv6(target),
+			State:       DNSStateOf(r, target),
 		})
 	}
 	prov := cfg["ddns_provider"]

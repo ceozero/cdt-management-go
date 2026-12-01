@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  ArchiveRestore,
   BellRing,
   Cloud,
   Download,
@@ -11,11 +12,13 @@ import {
   Palette,
   Save,
   Send,
+  ShieldAlert,
   SlidersHorizontal,
   TriangleAlert,
+  Upload,
   UserRound,
 } from 'lucide-react'
-import { SLOW_TIMEOUT_MS, fetchLatestRelease, post } from '../api'
+import { SLOW_TIMEOUT_MS, fetchLatestRelease, post, type LatestVersionInfo } from '../api'
 import type { Settings } from '../types'
 import { Segmented, Switch } from './ui'
 
@@ -26,7 +29,7 @@ type Props = {
   onDirtyChange?: (dirty: boolean) => void
 }
 
-type Tab = 'general' | 'ddns' | 'notify' | 'about'
+type Tab = 'general' | 'ddns' | 'notify' | 'backup' | 'about'
 type NotifyTab = 'channel' | 'category'
 
 const TIMEZONES = [
@@ -42,6 +45,7 @@ const TABS: { key: Tab; label: string; icon: typeof SlidersHorizontal }[] = [
   { key: 'general', label: '常规设置', icon: SlidersHorizontal },
   { key: 'ddns', label: 'DDNS', icon: Cloud },
   { key: 'notify', label: '通知', icon: BellRing },
+  { key: 'backup', label: '备份恢复', icon: ArchiveRestore },
   { key: 'about', label: '关于', icon: Info },
 ]
 
@@ -59,6 +63,13 @@ function makeDraft(settings: Settings): Settings {
   if (draft.theme !== 'dark' && draft.theme !== 'light') draft.theme = 'system'
   // 老后端 / 老配置没有 skin：默认绿色沉浸，别让分段控件空着
   if (draft.skin !== 'classic' && draft.skin !== 'glass') draft.skin = 'classic'
+  if (typeof draft.notify_on_spike !== 'boolean') draft.notify_on_spike = true
+  if (typeof draft.notify_on_billing_alert !== 'boolean') draft.notify_on_billing_alert = true
+  if (typeof draft.preempt_advance_switch !== 'boolean') draft.preempt_advance_switch = true
+  if (!draft.traffic_spike_gb_ph) draft.traffic_spike_gb_ph = '0'
+  if (!draft.billing_low_balance_cny) draft.billing_low_balance_cny = '0'
+  if (!draft.billing_low_balance_usd) draft.billing_low_balance_usd = '0'
+  if (!draft.billing_cost_limit) draft.billing_cost_limit = '0'
   return draft
 }
 
@@ -157,6 +168,13 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
         notify_on_limit_stop: form.notify_on_limit_stop,
         notify_on_error: form.notify_on_error,
         notify_on_keepalive: form.notify_on_keepalive,
+        notify_on_spike: Boolean(form.notify_on_spike),
+        notify_on_billing_alert: Boolean(form.notify_on_billing_alert),
+        preempt_advance_switch: Boolean(form.preempt_advance_switch),
+        traffic_spike_gb_ph: Number(form.traffic_spike_gb_ph || 0),
+        billing_low_balance_cny: Number(form.billing_low_balance_cny || 0),
+        billing_low_balance_usd: Number(form.billing_low_balance_usd || 0),
+        billing_cost_limit: Number(form.billing_cost_limit || 0),
         ddns: {
           enabled: form.ddns.enabled,
           provider: form.ddns.provider,
@@ -437,6 +455,81 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                       />
                     </div>
                   )}
+                </div>
+
+                <div className="section-head">
+                  <h2>
+                    <ShieldAlert size={14} /> 安全防线与预算熔断
+                  </h2>
+                  <span className="section-sub">抢占回收提前交接、突发流速预警与月账单硬上限</span>
+                </div>
+                <div>
+                  <Switch
+                    label="抢占式实例回收预告提前无损换班"
+                    hint="检测到阿里云发布抢占回收系统事件（Recycling）时，不等被动断网，立即在换班组 / 均衡组内提前拉起备机完成零中断交接"
+                    checked={Boolean(form.preempt_advance_switch)}
+                    onChange={(value) => patch((draft) => (draft.preempt_advance_switch = value))}
+                  />
+                </div>
+                <div className="grid-2">
+                  <div className="field">
+                    <label htmlFor="spikeLimit">突发流速预警线（GB/小时，0=关闭）</label>
+                    <input
+                      id="spikeLimit"
+                      className="input"
+                      type="number"
+                      min={0}
+                      step="0.5"
+                      value={form.traffic_spike_gb_ph ?? '0'}
+                      onChange={(event) =>
+                        patch((draft) => (draft.traffic_spike_gb_ph = event.target.value))
+                      }
+                    />
+                    <div className="hint">实例实时小时消耗超过该阈值时立即告警（同机每小时最多推一次）。</div>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="globalCostLimit">全局单机月账单熔断线（0=不限）</label>
+                    <input
+                      id="globalCostLimit"
+                      className="input"
+                      type="number"
+                      min={0}
+                      step="0.5"
+                      value={form.billing_cost_limit ?? '0'}
+                      onChange={(event) =>
+                        patch((draft) => (draft.billing_cost_limit = event.target.value))
+                      }
+                    />
+                    <div className="hint">实例未单独设置熔断线时按此全局阈值兜底，超限自动停机或编组交接。</div>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="lowBalCny">国内站账户余额预警线（¥，0=关闭）</label>
+                    <input
+                      id="lowBalCny"
+                      className="input"
+                      type="number"
+                      min={0}
+                      step="1"
+                      value={form.billing_low_balance_cny ?? '0'}
+                      onChange={(event) =>
+                        patch((draft) => (draft.billing_low_balance_cny = event.target.value))
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="lowBalUsd">国际站账户余额预警线（$，0=关闭）</label>
+                    <input
+                      id="lowBalUsd"
+                      className="input"
+                      type="number"
+                      min={0}
+                      step="1"
+                      value={form.billing_low_balance_usd ?? '0'}
+                      onChange={(event) =>
+                        patch((draft) => (draft.billing_low_balance_usd = event.target.value))
+                      }
+                    />
+                  </div>
                 </div>
 
                 <div className="section-head">
@@ -955,11 +1048,27 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                           })
                         }
                       />
+                      <Switch
+                        label="流量流速突增预警"
+                        hint="实例小时消耗流速超过常规设置里的突发流速预警线时推送提醒"
+                        checked={Boolean(form.notify_on_spike)}
+                        onChange={(value) => patch((draft) => (draft.notify_on_spike = value))}
+                      />
+                      <Switch
+                        label="账单熔断与余额不足提醒"
+                        hint="账户余额低于预警线，或实例本月账单触达熔断上限自动停机 / 换班时推送提醒"
+                        checked={Boolean(form.notify_on_billing_alert)}
+                        onChange={(value) =>
+                          patch((draft) => (draft.notify_on_billing_alert = value))
+                        }
+                      />
                     </div>
                   </>
                 )}
               </>
             )}
+
+            {tab === 'backup' && <BackupPanel onRestored={onSaved} />}
 
             {tab === 'about' && <AboutPanel repo={form.repo ?? ''} version={form.version ?? ''} />}
 
@@ -983,7 +1092,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
             )}
           </div>
 
-          {tab !== 'about' && (
+          {tab !== 'about' && tab !== 'backup' && (
             <div className="settings-actions">
               <span className="foot-note">所有改动都在点「保存」后生效</span>
               <span className="spacer" />
@@ -999,8 +1108,216 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
   )
 }
 
+function base64ToUint8Array(b64: string): Uint8Array {
+  const bin = window.atob(b64)
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i)
+  }
+  return out
+}
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf)
+  let binary = ''
+  const chunk = 0x8000
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk))
+  }
+  return window.btoa(binary)
+}
+
+function BackupPanel({ onRestored }: { onRestored: (message: string) => void }) {
+  const [currentPassword, setCurrentPassword] = useState('')
+  const [exportPassphrase, setExportPassphrase] = useState('')
+  const [exporting, setExporting] = useState(false)
+
+  const [backupFile, setBackupFile] = useState<File | null>(null)
+  const [importPassphrase, setImportPassphrase] = useState('')
+  const [importing, setImporting] = useState(false)
+
+  const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null)
+
+  async function doExport() {
+    setNotice(null)
+    if (!currentPassword) {
+      setNotice({ ok: false, text: '请输入当前管理员登录密码以确认身份' })
+      return
+    }
+    if (exportPassphrase.length < 8) {
+      setNotice({ ok: false, text: '备份加密口令至少需要 8 个字符' })
+      return
+    }
+    setExporting(true)
+    try {
+      const res = await post<{ filename: string; data_b64: string }>(
+        '/api/v1/backup/export',
+        {
+          current_password: currentPassword,
+          passphrase: exportPassphrase,
+        },
+        SLOW_TIMEOUT_MS,
+      )
+      const bytes = base64ToUint8Array(res.data_b64)
+      const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = res.filename || 'cdt-backup.cdtbackup'
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      URL.revokeObjectURL(url)
+      setCurrentPassword('')
+      setExportPassphrase('')
+      setNotice({ ok: true, text: `✅ 已生成并下载加密备份包：${res.filename}` })
+    } catch (err) {
+      setNotice({ ok: false, text: err instanceof Error ? err.message : '导出备份失败' })
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  async function doImport() {
+    setNotice(null)
+    if (!backupFile) {
+      setNotice({ ok: false, text: '请先选择 .cdtbackup 加密备份文件' })
+      return
+    }
+    if (!importPassphrase) {
+      setNotice({ ok: false, text: '请输入导出该备份时设置的解密口令' })
+      return
+    }
+    setImporting(true)
+    try {
+      const buf = await backupFile.arrayBuffer()
+      const dataB64 = arrayBufferToBase64(buf)
+      await post<{ ok: boolean; username: string }>(
+        '/api/v1/backup/import',
+        {
+          data_b64: dataB64,
+          passphrase: importPassphrase,
+        },
+        SLOW_TIMEOUT_MS,
+      )
+      setImportPassphrase('')
+      setNotice({ ok: true, text: '✅ 加密备份校验并恢复成功，正在重新加载面板…' })
+      onRestored('加密备份已完整恢复')
+      window.setTimeout(() => window.location.reload(), 350)
+    } catch (err) {
+      setNotice({ ok: false, text: err instanceof Error ? err.message : '恢复备份失败' })
+    } finally {
+      setImporting(false)
+    }
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+      <div className="section-head" style={{ marginBottom: 0 }}>
+        <h2>
+          <Download size={14} /> 导出全量加密备份包
+        </h2>
+        <span className="section-sub">含 SQLite 在线快照与主密钥，跨机迁移免重填 AK</span>
+      </div>
+      <div className="account-card">
+        <div className="grid-2">
+          <div className="field">
+            <label htmlFor="bkCurPw">当前管理员登录密码</label>
+            <input
+              id="bkCurPw"
+              className="input"
+              type="password"
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              placeholder="验证当前管理员身份"
+              autoComplete="current-password"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="bkExpPass">备份加密口令（至少 8 位）</label>
+            <input
+              id="bkExpPass"
+              className="input"
+              type="password"
+              value={exportPassphrase}
+              onChange={(e) => setExportPassphrase(e.target.value)}
+              placeholder="用于加密备份包，恢复时需输入"
+              autoComplete="new-password"
+            />
+          </div>
+        </div>
+        <div className="hint">
+          使用 <code>VACUUM INTO</code> 在线快照 + <code>PBKDF2-SHA256 (260k) + AES-256-GCM</code>{' '}
+          口令密封。请妥善保管口令，遗忘口令无法解密。
+        </div>
+        <div>
+          <button className="btn primary" onClick={() => void doExport()} disabled={exporting || importing}>
+            {exporting ? <LoaderCircle size={14} className="spin" /> : <Download size={14} />}
+            导出加密备份
+          </button>
+        </div>
+      </div>
+
+      <div className="section-head" style={{ marginBottom: 0 }}>
+        <h2>
+          <Upload size={14} /> 从加密备份在线恢复
+        </h2>
+        <span className="section-sub">隔离完整性校验通过后原子热切换，无需重启容器</span>
+      </div>
+      <div className="account-card">
+        <div className="grid-2">
+          <div className="field">
+            <label htmlFor="bkFile">选择备份文件（.cdtbackup）</label>
+            <input
+              id="bkFile"
+              className="input"
+              type="file"
+              accept=".cdtbackup,.json,application/octet-stream"
+              onChange={(e) => setBackupFile(e.target.files?.[0] ?? null)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="bkImpPass">备份解密口令</label>
+            <input
+              id="bkImpPass"
+              className="input"
+              type="password"
+              value={importPassphrase}
+              onChange={(e) => setImportPassphrase(e.target.value)}
+              placeholder="输入导出备份时设定的口令"
+              autoComplete="off"
+            />
+          </div>
+        </div>
+        <div className="hint" style={{ color: 'var(--amber)' }}>
+          注意：恢复会用备份包内的全部实例、编组、密钥与设置覆盖当前面板数据。
+        </div>
+        <div>
+          <button className="btn" onClick={() => void doImport()} disabled={importing || exporting}>
+            {importing ? <LoaderCircle size={14} className="spin" /> : <ArchiveRestore size={14} />}
+            验证并立即恢复
+          </button>
+        </div>
+      </div>
+
+      {notice && (
+        <div
+          className="auth-error"
+          style={{
+            background: notice.ok ? 'var(--green-soft)' : 'var(--red-soft)',
+            color: notice.ok ? 'var(--green)' : 'var(--red)',
+          }}
+        >
+          {!notice.ok && <TriangleAlert size={14} />}
+          {notice.text}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function AboutPanel({ repo, version }: { repo: string; version: string }) {
-  const [latest, setLatest] = useState('')
+  const [latest, setLatest] = useState<LatestVersionInfo | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -1020,15 +1337,27 @@ function AboutPanel({ repo, version }: { repo: string; version: string }) {
     }
   }
 
-  // 打开「关于」时自动查一次最新版本，无需手动点
   useEffect(() => {
     if (repo) void check()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repo])
 
-  const newer = Boolean(latest) && latest.replace(/^v/, '') !== version
+  const shaMatch = version.match(/-([0-9a-f]{7,40})$/i)
+  const currentSha = shaMatch ? shaMatch[1].slice(0, 7).toLowerCase() : ''
+  const newer = latest
+    ? latest.isCommit
+      ? Boolean(currentSha) && currentSha !== (latest.shortSha ?? '').toLowerCase()
+      : latest.label.replace(/^v/, '') !== version
+    : false
   const repoUrl = repo ? `https://github.com/${repo}` : ''
-  const latestText = latest ? latest.replace(/^v/, 'v') : ''
+  const latestText = latest ? latest.label : ''
+  const statusSuffix = latest
+    ? newer
+      ? `（可更新镜像 :${latest.shortSha ?? latest.label}）`
+      : latest.isCommit && !currentSha
+        ? '（开发版构建）'
+        : '（已是最新）'
+    : ''
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -1068,7 +1397,7 @@ function AboutPanel({ repo, version }: { repo: string; version: string }) {
             <span className={`about-latest ${newer ? 'newer' : 'latest'}`}>
               <span className="about-dot" />
               {latestText}
-              {newer ? '（可更新）' : '（已是最新）'}
+              {statusSuffix}
             </span>
           ) : (
             <span className="about-latest dim">未检查</span>

@@ -1,13 +1,18 @@
 package engine
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/ceozero/cdt-management-go/internal/messages"
+	"github.com/ceozero/cdt-management-go/internal/provider/aliyun"
 	"github.com/ceozero/cdt-management-go/internal/store"
 )
 
@@ -103,26 +108,44 @@ func (c *Coordinator) RefreshServerBilling(serverID int64, force bool) (*Billing
 	}
 
 	cycle := c.CurrentBillingCycle(cfg)
+	var (
+		billRes aliyun.BillSnapshot
+		bErr    error
+		balRes  aliyun.BalanceSnapshot
+		aErr    error
+		wg      sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		billRes, bErr = c.Aliyun.GetInstanceBill(*srv, cycle)
+	}()
+	go func() {
+		defer wg.Done()
+		balRes, aErr = c.Aliyun.GetAccountBalance(*srv, force)
+	}()
+	wg.Wait()
+
 	var costPtr, balPtr *float64
 	var currency, detectedSite string
 	var errs []string
 
-	if bill, bErr := c.Aliyun.GetInstanceBill(*srv, cycle); bErr != nil {
+	if bErr != nil {
 		errs = append(errs, bErr.Error())
 	} else {
-		v := bill.Total
+		v := billRes.Total
 		costPtr = &v
-		detectedSite = bill.Site
+		detectedSite = billRes.Site
 	}
 
-	if bal, aErr := c.Aliyun.GetAccountBalance(*srv, force); aErr != nil {
+	if aErr != nil {
 		errs = append(errs, aErr.Error())
 	} else {
-		v := bal.Amount
+		v := balRes.Amount
 		balPtr = &v
-		currency = bal.Currency
+		currency = balRes.Currency
 		if detectedSite == "" {
-			detectedSite = bal.Site
+			detectedSite = balRes.Site
 		}
 	}
 
@@ -151,6 +174,14 @@ func (c *Coordinator) RefreshServerBilling(serverID int64, force bool) (*Billing
 			currency = "CNY"
 		}
 	}
+	srv.MonthlyCost = costPtr
+	srv.BalanceAmount = balPtr
+	srv.BillingCurrency = currency
+	if writeCycle != "" {
+		srv.BillingCycle = writeCycle
+	}
+	c.evaluateBillingSafeguards(*srv, cfg, costPtr, balPtr, currency, cycle)
+
 	return &BillingSummary{
 		MonthlyCost: costPtr,
 		Balance:     balPtr,
@@ -160,6 +191,85 @@ func (c *Coordinator) RefreshServerBilling(serverID int64, force bool) (*Billing
 		UpdatedAt:   c.Clk.Unix(),
 		Error:       errText,
 	}, nil
+}
+
+func (c *Coordinator) evaluateBillingSafeguards(srv store.Server, cfg map[string]string, costPtr, balPtr *float64, currency, cycle string) {
+	notifyAllowed := cfg["notify_on_billing_alert"] != "0"
+
+	// 1. Low Account Balance Alert (deduplicated per AccessKeyID + BillingCycle)
+	if balPtr != nil && !math.IsNaN(*balPtr) {
+		rawThresh := cfg["billing_low_balance_cny"]
+		if strings.EqualFold(currency, "USD") {
+			rawThresh = cfg["billing_low_balance_usd"]
+		}
+		thresh, err := strconv.ParseFloat(strings.TrimSpace(rawThresh), 64)
+		akSum := sha256.Sum256([]byte(strings.TrimSpace(srv.AccessKeyID) + ":" + strings.ToUpper(currency)))
+		balFlag := fmt.Sprintf("low_bal:%s:%s", hex.EncodeToString(akSum[:])[:12], cycle)
+
+		if err == nil && thresh > 0 && *balPtr < thresh {
+			if !c.Store.GetFlag(balFlag) {
+				c.Store.SetFlag(balFlag)
+				eid := c.Store.AddEvent(store.AddEventOpts{
+					Kind:     "billing",
+					Title:    messages.Ev("账户余额不足预警", messages.ObjServer(srv.Label)),
+					Detail:   fmt.Sprintf("可用余额 %.2f %s 低于预警线 %s %s", *balPtr, currency, messages.FormatFloatClean(thresh), currency),
+					Level:    "warning",
+					ServerID: srv.ID,
+				})
+				if notifyAllowed {
+					res := c.Notify.SendAll(cfg, messages.LowBalance(srv, *balPtr, thresh, currency))
+					c.Notify.NoteNotify(c.Store, eid, res)
+				}
+			}
+		} else if c.Store.GetFlag(balFlag) {
+			c.Store.ClearFlag(balFlag)
+		}
+	}
+
+	// 2. Per-Server Monthly Cost Circuit Breaker
+	limit := EffectiveCostLimit(srv, cfg)
+	costFlag := fmt.Sprintf("cost_breaker:%d:%s", srv.ID, cycle)
+	if costPtr != nil && limit > 0 && *costPtr >= limit {
+		grouped := c.GroupedServerIDs()
+		if !grouped[srv.ID] && !c.Store.GetFlag(costFlag) {
+			c.Store.SetFlag(costFlag)
+			// Refresh latest status & stop if needed
+			fullSrv, _ := c.Store.GetServer(srv.ID, true)
+			if fullSrv != nil {
+				_ = c.RefreshServerObj(fullSrv, false)
+				mode := fullSrv.StoppedMode
+				if !IsStoppedAnyMode(*fullSrv) {
+					if m, sErr := c.StopServerByPref(*fullSrv); sErr == nil {
+						mode = m
+					}
+				}
+				// Pause keepalive if active
+				if kas, kErr := c.Store.KeepaliveSchedules(); kErr == nil {
+					if ka, ok := kas[srv.ID]; ok && ka.Enabled {
+						_ = c.Store.SetKeepaliveEnabled(ka.ID, false)
+						c.closeKeepaliveEvent(srv.ID, fullSrv.Label, "当月账单触达熔断上限，已停机并暂停保活")
+					}
+				}
+				eid := c.Store.AddEvent(store.AddEventOpts{
+					Kind:          "limit_stop",
+					Title:         messages.Ev("月度费用触顶，熔断停机", messages.ObjServer(fullSrv.Label)),
+					Detail:        fmt.Sprintf("当月账单 %.2f %s 已达熔断上限 %s %s", *costPtr, currency, messages.FormatFloatClean(limit), currency),
+					Level:         "error",
+					ServerID:      srv.ID,
+					Status:        "running",
+					PendingStatus: "Stopped",
+					PendingKind:   "limit_stop",
+				})
+				c.Store.AddEventProgress(eid, fmt.Sprintf("已触发月度账单熔断（%.2f / %s %s）", *costPtr, messages.FormatFloatClean(limit), currency), false)
+				if notifyAllowed {
+					res := c.Notify.SendAll(cfg, messages.CostBreaker(*fullSrv, *costPtr, limit, currency, mode))
+					c.Notify.NoteNotify(c.Store, eid, res)
+				}
+			}
+		}
+	} else if c.Store.GetFlag(costFlag) {
+		c.Store.ClearFlag(costFlag)
+	}
 }
 
 func (c *Coordinator) RefreshBillingDue() int {
@@ -180,7 +290,7 @@ func (c *Coordinator) RefreshBillingDue() int {
 	curCycle := c.CurrentBillingCycle(cfg)
 	now := c.Clk.Unix()
 	monitored := make(map[int64]bool, len(servers))
-	refreshed := 0
+	var due []int64
 
 	for _, s := range servers {
 		monitored[s.ID] = true
@@ -190,13 +300,18 @@ func (c *Coordinator) RefreshBillingDue() int {
 		if s.BillingUpdatedAt > 0 && now-s.BillingUpdatedAt < ttl && (s.BillingCycle == "" || s.BillingCycle == curCycle) {
 			continue
 		}
-		if snap, err := c.RefreshServerBilling(s.ID, false); err == nil && snap != nil {
-			refreshed++
-		}
+		due = append(due, s.ID)
 	}
 
+	var refreshed atomic.Int32
+	parallelFor(due, DefaultPatrolPool, func(_ int, sid int64) {
+		if snap, err := c.RefreshServerBilling(sid, false); err == nil && snap != nil {
+			refreshed.Add(1)
+		}
+	})
+
 	c.CloseOrphanBillingErrors(monitored)
-	return refreshed
+	return int(refreshed.Load())
 }
 
 func (c *Coordinator) markBillingTransition(srv store.Server, errText string, ttl int, tzName string) {

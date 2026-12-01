@@ -86,7 +86,11 @@ func (s *Store) SetSettings(values map[string]string) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.EmitChange("settings")
+	return nil
 }
 
 // InitializeAdmin atomically checks `initialized != '1'` and stores the initial admin credentials inside a single write transaction.
@@ -249,8 +253,10 @@ func (s *Store) IsSessionRevoked(tokenID string) (bool, error) {
 
 const serverColumns = `id, label, access_key_id, access_key_secret, region_id, site, instance_id,
 quota_gb, threshold_gb, remark, traffic_used, instance_status, stop_mode, stopped_mode,
-public_ip, traffic_checked_at, status_checked_at, monthly_cost, balance_amount,
-billing_currency, billing_cycle, billing_updated_at, billing_error, created_at, sort_order`
+public_ip, ipv6_addr, traffic_checked_at, status_checked_at, monthly_cost, balance_amount,
+billing_currency, billing_cycle, billing_updated_at, billing_error,
+max_monthly_cost, health_check_mode, health_check_target, health_status, health_fail_streak, health_checked_at, health_detail, spot_reclaim_at,
+created_at, sort_order`
 
 func (s *Store) scanServer(scanner interface{ Scan(...any) error }, decryptSecret bool) (Server, error) {
 	var srv Server
@@ -260,8 +266,10 @@ func (s *Store) scanServer(scanner interface{ Scan(...any) error }, decryptSecre
 	err := scanner.Scan(
 		&srv.ID, &srv.Label, &srv.AccessKeyID, &rawSecret, &srv.RegionID, &srv.Site, &srv.InstanceID,
 		&srv.QuotaGB, &srv.ThresholdGB, &srv.Remark, &trafficUsed, &srv.InstanceStatus, &srv.StopMode, &srv.StoppedMode,
-		&srv.PublicIP, &srv.TrafficCheckedAt, &srv.StatusCheckedAt, &monthlyCost, &balanceAmount,
-		&srv.BillingCurrency, &srv.BillingCycle, &srv.BillingUpdatedAt, &srv.BillingError, &srv.CreatedAt, &srv.SortOrder,
+		&srv.PublicIP, &srv.IPv6Addr, &srv.TrafficCheckedAt, &srv.StatusCheckedAt, &monthlyCost, &balanceAmount,
+		&srv.BillingCurrency, &srv.BillingCycle, &srv.BillingUpdatedAt, &srv.BillingError,
+		&srv.MaxMonthlyCost, &srv.HealthCheckMode, &srv.HealthCheckTarget, &srv.HealthStatus, &srv.HealthFailStreak, &srv.HealthCheckedAt, &srv.HealthDetail, &srv.SpotReclaimAt,
+		&srv.CreatedAt, &srv.SortOrder,
 	)
 	if err != nil {
 		return Server{}, err
@@ -361,21 +369,24 @@ func (s *Store) UpsertServer(in ServerUpsertInput) (int64, error) {
 	}
 
 	var existing struct {
-		ak        string
-		sk        string
-		site      string
-		instance  string
-		stopMode  string
-		region    string
-		quota     float64
-		threshold float64
+		ak                string
+		sk                string
+		site              string
+		instance          string
+		stopMode          string
+		region            string
+		quota             float64
+		threshold         float64
+		maxMonthlyCost    float64
+		healthCheckMode   string
+		healthCheckTarget string
 	}
 	hasExisting := false
 	if in.ID > 0 {
 		err := s.readDB.QueryRow(
-			`SELECT access_key_id, access_key_secret, site, instance_id, stop_mode, region_id, quota_gb, threshold_gb FROM servers WHERE id=?`,
+			`SELECT access_key_id, access_key_secret, site, instance_id, stop_mode, region_id, quota_gb, threshold_gb, max_monthly_cost, health_check_mode, health_check_target FROM servers WHERE id=?`,
 			in.ID,
-		).Scan(&existing.ak, &existing.sk, &existing.site, &existing.instance, &existing.stopMode, &existing.region, &existing.quota, &existing.threshold)
+		).Scan(&existing.ak, &existing.sk, &existing.site, &existing.instance, &existing.stopMode, &existing.region, &existing.quota, &existing.threshold, &existing.maxMonthlyCost, &existing.healthCheckMode, &existing.healthCheckTarget)
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, Validationf("服务器不存在")
 		}
@@ -421,6 +432,28 @@ func (s *Store) UpsertServer(in ServerUpsertInput) (int64, error) {
 		return 0, Validationf("阈值必须大于 0 且不超过配额 %g GB", quota)
 	}
 
+	maxCost := existing.maxMonthlyCost
+	if in.MaxMonthlyCost != nil {
+		if math.IsNaN(*in.MaxMonthlyCost) || math.IsInf(*in.MaxMonthlyCost, 0) || *in.MaxMonthlyCost < 0 {
+			return 0, Validationf("月度费用熔断上限必须是大于等于 0 的数字")
+		}
+		maxCost = *in.MaxMonthlyCost
+	}
+
+	hcMode := NormalizeHealthMode(existing.healthCheckMode)
+	if in.HealthCheckMode != nil {
+		hcMode = NormalizeHealthMode(*in.HealthCheckMode)
+	}
+	hcTarget := existing.healthCheckTarget
+	if in.HealthCheckTarget != nil {
+		hcTarget = strings.TrimSpace(*in.HealthCheckTarget)
+	}
+	if hcMode == "" {
+		hcTarget = ""
+	} else if err := ValidateHealthTarget(hcMode, hcTarget); err != nil {
+		return 0, err
+	}
+
 	if hasExisting {
 		if ak == "" {
 			ak = existing.ak
@@ -446,14 +479,21 @@ func (s *Store) UpsertServer(in ServerUpsertInput) (int64, error) {
 		}
 
 		billingChanged := ak != existing.ak || instance != existing.instance || site != NormalizeSite(existing.site)
+		hcChanged := hcMode != NormalizeHealthMode(existing.healthCheckMode) || hcTarget != existing.healthCheckTarget
 		resetSQL := ""
 		if billingChanged {
-			resetSQL = `, monthly_cost=NULL, balance_amount=NULL, billing_currency='', billing_cycle='', billing_updated_at=0, billing_error=''`
+			resetSQL += `, monthly_cost=NULL, balance_amount=NULL, billing_currency='', billing_cycle='', billing_updated_at=0, billing_error=''`
+		}
+		if hcChanged {
+			resetSQL += `, health_status='', health_fail_streak=0, health_checked_at=0, health_detail=''`
 		}
 		_, err := s.writeDB.Exec(
-			`UPDATE servers SET label=?, access_key_id=?, access_key_secret=?, region_id=?, site=?, instance_id=?, quota_gb=?, threshold_gb=?, remark=?, stop_mode=?`+resetSQL+` WHERE id=?`,
-			label, ak, encSecret, region, site, instance, quota, threshold, remark, stopMode, in.ID,
+			`UPDATE servers SET label=?, access_key_id=?, access_key_secret=?, region_id=?, site=?, instance_id=?, quota_gb=?, threshold_gb=?, remark=?, stop_mode=?, max_monthly_cost=?, health_check_mode=?, health_check_target=?`+resetSQL+` WHERE id=?`,
+			label, ak, encSecret, region, site, instance, quota, threshold, remark, stopMode, maxCost, hcMode, hcTarget, in.ID,
 		)
+		if err == nil {
+			s.EmitChange("servers")
+		}
 		return in.ID, err
 	}
 
@@ -479,13 +519,56 @@ func (s *Store) UpsertServer(in ServerUpsertInput) (int64, error) {
 		label = tailRunes(ak, 6)
 	}
 	res, err := s.writeDB.Exec(
-		`INSERT INTO servers(label, access_key_id, access_key_secret, region_id, site, instance_id, quota_gb, threshold_gb, remark, stop_mode, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		label, ak, encSecret, region, site, instance, quota, threshold, remark, stopMode, s.clk.Unix(),
+		`INSERT INTO servers(label, access_key_id, access_key_secret, region_id, site, instance_id, quota_gb, threshold_gb, remark, stop_mode, max_monthly_cost, health_check_mode, health_check_target, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		label, ak, encSecret, region, site, instance, quota, threshold, remark, stopMode, maxCost, hcMode, hcTarget, s.clk.Unix(),
 	)
 	if err != nil {
 		return 0, err
 	}
-	return res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err == nil {
+		s.EmitChange("servers")
+	}
+	return id, err
+}
+
+func ValidateHealthTarget(mode, target string) error {
+	target = strings.TrimSpace(target)
+	switch mode {
+	case "tcp":
+		p, err := strconv.Atoi(target)
+		if err != nil || p < 1 || p > 65535 {
+			return Validationf("TCP 健康探针请填写 1～65535 的端口号")
+		}
+		return nil
+	case "http":
+		if target == "" {
+			return Validationf("HTTP 健康探针目标不能为空（例如 8080/health 或 https://443/）")
+		}
+		// Disallow arbitrary hostnames/IPs to prevent SSRF; only allow [http(s)://][port][/path]
+		raw := target
+		if strings.HasPrefix(raw, "http://") {
+			raw = strings.TrimPrefix(raw, "http://")
+		} else if strings.HasPrefix(raw, "https://") {
+			raw = strings.TrimPrefix(raw, "https://")
+		}
+		raw = strings.TrimPrefix(raw, ":")
+		portPart := raw
+		if slash := strings.IndexByte(raw, '/'); slash >= 0 {
+			portPart = raw[:slash]
+		}
+		if portPart != "" {
+			p, err := strconv.Atoi(portPart)
+			if err != nil || p < 1 || p > 65535 {
+				return Validationf("HTTP 探针仅允许指定端口与路径（如 8080/health 或 /health），探针固定连接该实例自身公网 IP")
+			}
+		} else if !strings.HasPrefix(raw, "/") {
+			return Validationf("HTTP 探针格式示例：8080/health、https://443/health 或 /")
+		}
+		return nil
+	default:
+		return nil
+	}
 }
 
 func tailRunes(str string, n int) string {
@@ -520,7 +603,11 @@ func (s *Store) ReorderServers(ids []int64) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.EmitChange("settings")
+	return nil
 }
 
 func (s *Store) DeleteServer(id int64) error {
@@ -551,7 +638,7 @@ func (s *Store) DeleteServer(id int64) error {
 		return err
 	}
 	_, _ = tx.Exec(
-		`DELETE FROM runtime_flags WHERE key IN (?,?,?,?,?,?,?,?,?,?,?,?) OR key LIKE ?`,
+		`DELETE FROM runtime_flags WHERE key IN (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) OR key LIKE ? OR key LIKE ?`,
 		fmt.Sprintf("read_err:%d", id),
 		fmt.Sprintf("billing_err:%d", id),
 		fmt.Sprintf("traffic_empty:%d", id),
@@ -564,15 +651,24 @@ func (s *Store) DeleteServer(id int64) error {
 		fmt.Sprintf("keepalive_rest_fail:%d", id),
 		fmt.Sprintf("keepalive_resume_pending:%d", id),
 		fmt.Sprintf("keepalive_conflict:%d", id),
+		fmt.Sprintf("spike_alert:%d", id),
+		fmt.Sprintf("spot_notice:%d", id),
+		fmt.Sprintf("health_err:%d", id),
+		fmt.Sprintf("cost_limit:%d", id),
 		fmt.Sprintf("limit_stop:%%:%d", id),
+		fmt.Sprintf("cost_breaker:%d:%%", id),
 	)
 	if _, err := tx.Exec(
-		`UPDATE dns_records SET target_kind='', target_id=0, last_ip='', last_status='', last_at=0, updated_at=? WHERE target_kind='server' AND target_id=?`,
+		`UPDATE dns_records SET target_kind='', target_id=0, last_ip='', last_ipv6='', last_status='', last_at=0, updated_at=? WHERE target_kind='server' AND target_id=?`,
 		now, id,
 	); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.EmitChange("settings")
+	return nil
 }
 
 func (s *Store) UpdateServerSite(id int64, site string) error {
@@ -612,6 +708,10 @@ func (s *Store) UpdateServerBilling(id int64, monthlyCost *float64, balance *flo
 }
 
 func (s *Store) UpdateServerRuntime(id int64, traffic *float64, status *string, stoppedMode *string, publicIP *string, regionID string) error {
+	return s.UpdateServerRuntimeV2(id, traffic, status, stoppedMode, publicIP, nil, regionID, nil)
+}
+
+func (s *Store) UpdateServerRuntimeV2(id int64, traffic *float64, status *string, stoppedMode *string, publicIP *string, ipv6Addr *string, regionID string, spotReclaimAt *int64) error {
 	now := s.clk.Unix()
 	if traffic != nil {
 		if _, err := s.writeDB.Exec(`UPDATE servers SET traffic_used=?, traffic_checked_at=? WHERE id=?`, *traffic, now, id); err != nil {
@@ -627,16 +727,40 @@ func (s *Store) UpdateServerRuntime(id int64, traffic *float64, status *string, 
 		if publicIP != nil {
 			ip = *publicIP
 		}
-		if ip != "" {
-			if _, err := s.writeDB.Exec(
-				`UPDATE servers SET instance_status=?, stopped_mode=?, public_ip=?, status_checked_at=? WHERE id=?`,
-				*status, sm, ip, now, id,
-			); err != nil {
-				return err
+		ip6 := ""
+		if ipv6Addr != nil {
+			ip6 = *ipv6Addr
+		}
+		isStopped := strings.HasPrefix(*status, "Stop") || strings.Contains(*status, "Releas")
+		if ip != "" || ipv6Addr != nil {
+			if isStopped && ip == "" {
+				_, err := s.writeDB.Exec(
+					`UPDATE servers SET instance_status=?, stopped_mode=?, public_ip='', ipv6_addr=?, status_checked_at=? WHERE id=?`,
+					*status, sm, ip6, now, id,
+				)
+				if err != nil {
+					return err
+				}
+			} else if ip != "" {
+				_, err := s.writeDB.Exec(
+					`UPDATE servers SET instance_status=?, stopped_mode=?, public_ip=?, ipv6_addr=CASE WHEN ?<>'' THEN ? ELSE ipv6_addr END, status_checked_at=? WHERE id=?`,
+					*status, sm, ip, ip6, ip6, now, id,
+				)
+				if err != nil {
+					return err
+				}
+			} else {
+				_, err := s.writeDB.Exec(
+					`UPDATE servers SET instance_status=?, stopped_mode=?, ipv6_addr=?, status_checked_at=? WHERE id=?`,
+					*status, sm, ip6, now, id,
+				)
+				if err != nil {
+					return err
+				}
 			}
-		} else if strings.HasPrefix(*status, "Stop") || strings.Contains(*status, "Releas") {
+		} else if isStopped {
 			if _, err := s.writeDB.Exec(
-				`UPDATE servers SET instance_status=?, stopped_mode=?, public_ip='', status_checked_at=? WHERE id=?`,
+				`UPDATE servers SET instance_status=?, stopped_mode=?, public_ip='', ipv6_addr='', status_checked_at=? WHERE id=?`,
 				*status, sm, now, id,
 			); err != nil {
 				return err
@@ -649,6 +773,9 @@ func (s *Store) UpdateServerRuntime(id int64, traffic *float64, status *string, 
 				return err
 			}
 		}
+	}
+	if spotReclaimAt != nil {
+		_, _ = s.writeDB.Exec(`UPDATE servers SET spot_reclaim_at=? WHERE id=?`, *spotReclaimAt, id)
 	}
 	if regionID != "" {
 		var oldRegion string
@@ -664,7 +791,19 @@ func (s *Store) UpdateServerRuntime(id int64, traffic *float64, status *string, 
 			_, _ = s.writeDB.Exec(`UPDATE servers SET region_id=?, quota_gb=?, threshold_gb=? WHERE id=?`, regionID, quota, threshold, id)
 		}
 	}
+	s.EmitChange("runtime")
 	return nil
+}
+
+func (s *Store) UpdateServerHealth(id int64, status string, failStreak int, detail string) error {
+	_, err := s.writeDB.Exec(
+		`UPDATE servers SET health_status=?, health_fail_streak=?, health_checked_at=?, health_detail=? WHERE id=?`,
+		status, failStreak, s.clk.Unix(), detail, id,
+	)
+	if err == nil {
+		s.EmitChange("health")
+	}
+	return err
 }
 
 func (s *Store) AddSample(serverID int64, used float64, status string) {
@@ -890,7 +1029,7 @@ func (s *Store) DeleteKeepalive(id int64) error {
 
 func (s *Store) ListDNSRecords() ([]DNSRecord, error) {
 	rows, err := s.readDB.Query(
-		`SELECT record, target_kind, target_id, last_ip, last_status, last_at, updated_at, sort_order
+		`SELECT record, record_type, target_kind, target_id, last_ip, last_ipv6, last_status, last_at, updated_at, sort_order
 		 FROM dns_records
 		 ORDER BY CASE WHEN sort_order=0 THEN rowid + 1000000 ELSE sort_order END, rowid`,
 	)
@@ -902,9 +1041,10 @@ func (s *Store) ListDNSRecords() ([]DNSRecord, error) {
 	out := make([]DNSRecord, 0, 8)
 	for rows.Next() {
 		var r DNSRecord
-		if err := rows.Scan(&r.Record, &r.TargetKind, &r.TargetID, &r.LastIP, &r.LastStatus, &r.LastAt, &r.UpdatedAt, &r.SortOrder); err != nil {
+		if err := rows.Scan(&r.Record, &r.RecordType, &r.TargetKind, &r.TargetID, &r.LastIP, &r.LastIPv6, &r.LastStatus, &r.LastAt, &r.UpdatedAt, &r.SortOrder); err != nil {
 			return nil, err
 		}
+		r.RecordType = NormalizeDNSRecordType(r.RecordType)
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -913,23 +1053,44 @@ func (s *Store) ListDNSRecords() ([]DNSRecord, error) {
 func (s *Store) GetDNSRecord(record string) (*DNSRecord, error) {
 	var r DNSRecord
 	err := s.readDB.QueryRow(
-		`SELECT record, target_kind, target_id, last_ip, last_status, last_at, updated_at, sort_order FROM dns_records WHERE record=?`,
+		`SELECT record, record_type, target_kind, target_id, last_ip, last_ipv6, last_status, last_at, updated_at, sort_order FROM dns_records WHERE record=?`,
 		record,
-	).Scan(&r.Record, &r.TargetKind, &r.TargetID, &r.LastIP, &r.LastStatus, &r.LastAt, &r.UpdatedAt, &r.SortOrder)
+	).Scan(&r.Record, &r.RecordType, &r.TargetKind, &r.TargetID, &r.LastIP, &r.LastIPv6, &r.LastStatus, &r.LastAt, &r.UpdatedAt, &r.SortOrder)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	r.RecordType = NormalizeDNSRecordType(r.RecordType)
 	return &r, nil
 }
 
 func (s *Store) EnsureDNSRecord(record string) error {
+	return s.EnsureDNSRecordWithType(record, "A")
+}
+
+func (s *Store) EnsureDNSRecordWithType(record, recordType string) error {
+	rt := NormalizeDNSRecordType(recordType)
 	_, err := s.writeDB.Exec(
-		`INSERT INTO dns_records(record, updated_at) VALUES(?, ?) ON CONFLICT(record) DO NOTHING`,
-		record, s.clk.Unix(),
+		`INSERT INTO dns_records(record, record_type, updated_at) VALUES(?, ?, ?) ON CONFLICT(record) DO NOTHING`,
+		record, rt, s.clk.Unix(),
 	)
+	if err == nil {
+		s.EmitChange("dns")
+	}
+	return err
+}
+
+func (s *Store) SetDNSRecordType(record, recordType string) error {
+	rt := NormalizeDNSRecordType(recordType)
+	_, err := s.writeDB.Exec(
+		`UPDATE dns_records SET record_type=?, updated_at=? WHERE record=?`,
+		rt, s.clk.Unix(), record,
+	)
+	if err == nil {
+		s.EmitChange("dns")
+	}
 	return err
 }
 
@@ -984,7 +1145,11 @@ func (s *Store) ReorderDNSRecords(ordered []string) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.EmitChange("settings")
+	return nil
 }
 
 func (s *Store) BindDNSRecord(record, kind string, targetID int64) error {
@@ -1000,9 +1165,12 @@ func (s *Store) BindDNSRecord(record, kind string, targetID int64) error {
 
 func (s *Store) UnbindDNSRecord(record string) error {
 	_, err := s.writeDB.Exec(
-		`UPDATE dns_records SET target_kind='', target_id=0, last_ip='', last_status='', last_at=0, updated_at=? WHERE record=?`,
+		`UPDATE dns_records SET target_kind='', target_id=0, last_ip='', last_ipv6='', last_status='', last_at=0, updated_at=? WHERE record=?`,
 		s.clk.Unix(), record,
 	)
+	if err == nil {
+		s.EmitChange("dns")
+	}
 	return err
 }
 
@@ -1032,13 +1200,20 @@ func (s *Store) DNSRecordsOf(kind string, targetID int64) ([]string, error) {
 }
 
 func (s *Store) SetDNSState(record, ip, status string, at *int64) error {
+	return s.SetDNSStateFull(record, ip, "", status, at)
+}
+
+func (s *Store) SetDNSStateFull(record, ip, ipv6, status string, at *int64) error {
 	ts := s.clk.Unix()
 	if at != nil {
 		ts = *at
 	}
 	_, err := s.writeDB.Exec(
-		`UPDATE dns_records SET last_ip=?, last_status=?, last_at=? WHERE record=?`,
-		ip, status, ts, record,
+		`UPDATE dns_records SET last_ip=?, last_ipv6=?, last_status=?, last_at=? WHERE record=?`,
+		ip, ipv6, status, ts, record,
 	)
+	if err == nil {
+		s.EmitChange("dns")
+	}
 	return err
 }

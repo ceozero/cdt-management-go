@@ -75,3 +75,46 @@ func TestCloudflareSyncAndVerify(t *testing.T) {
 		t.Fatalf("unexpected Sync result: %+v (putCalls=%d)", res, putCalls)
 	}
 }
+
+func TestIPv6ValidationAndAAAASyncAutoCreate(t *testing.T) {
+	if !IsPublicIPv6("240b:4000:93:10::1e") {
+		t.Fatal("240b:4000:93:10::1e should be valid public IPv6")
+	}
+	for _, bad := range []string{"", "47.243.1.1", "::1", "fe80::1", "fd12:3456::1", "2001:db8::1"} {
+		if IsPublicIPv6(bad) {
+			t.Fatalf("%s should NOT be accepted as public IPv6", bad)
+		}
+	}
+
+	clk := clock.NewFakeClock(time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC))
+	cli := NewClient(5, false, clk)
+	created := false
+	postCalls := 0
+	cli.HTTP = &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet && r.URL.Path == "/client/v4/zones" {
+			return cfResp(200, `{"success":true,"result":[{"id":"zone_v6"}]}`), nil
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/client/v4/zones/zone_v6/dns_records" {
+			if !created {
+				return cfResp(200, `{"success":true,"result":[]}`), nil
+			}
+			return cfResp(200, `{"success":true,"result":[{"id":"rec_v6","type":"AAAA","content":"240b:4000:93:10::1e","proxied":false}]}`), nil
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/client/v4/zones/zone_v6/dns_records" {
+			postCalls++
+			created = true
+			return cfResp(200, `{"success":true,"result":{"id":"rec_v6","type":"AAAA","content":"240b:4000:93:10::1e"}}`), nil
+		}
+		return cfResp(404, `{}`), nil
+	})}
+
+	cfg := map[string]string{
+		"ddns_enabled":  "1",
+		"ddns_cf_token": "cf_tok_secret",
+		"ddns_records":  `["v6.example.com"]`,
+	}
+	res := cli.SyncRecordType("240b:4000:93:10::1e", cfg, "v6.example.com", "AAAA", false, true)
+	if res.Status != StatusSynced || !res.Changed || postCalls != 1 {
+		t.Fatalf("expected AAAA record auto-created via POST, got %+v (postCalls=%d)", res, postCalls)
+	}
+}

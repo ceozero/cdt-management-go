@@ -1,25 +1,28 @@
-import { useEffect, useLayoutEffect, useRef, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, type ReactNode } from 'react'
 import { Hand, HeartPulse, Repeat, Scale, X } from 'lucide-react'
 import type { OwnerKind } from '../owners'
 import { poolName, poolOf } from '../regions'
+import { IS_GLASS } from '../skin'
 
 /* -------------------------------------------------------------- 徽章 */
 
-export type Tone = 'green' | 'red' | 'amber' | 'blue' | 'gray'
+export type Tone = 'live' | 'green' | 'red' | 'amber' | 'blue' | 'gray'
 
 export function Badge({
   tone = 'gray',
   children,
   pulse = false,
   dot = true,
+  className = '',
 }: {
   tone?: Tone
   children: ReactNode
   pulse?: boolean
   dot?: boolean
+  className?: string
 }) {
   return (
-    <span className={`badge ${tone}${pulse ? ' pulse' : ''}`}>
+    <span className={`badge ${tone}${pulse ? ' pulse' : ''} ${className}`.trim()}>
       {dot && <i className="dot" />}
       {children}
     </span>
@@ -27,7 +30,7 @@ export function Badge({
 }
 
 const STATUS_TONE: Record<string, Tone> = {
-  Running: 'green',
+  Running: IS_GLASS ? 'live' : 'green',
   Stopped: 'gray',
   Starting: 'amber',
   Stopping: 'amber',
@@ -74,8 +77,8 @@ export function groupStateTone(state: string): Tone {
   if (state === 'scheduled') return 'green'
   if (state === 'failover') return 'amber'
   if (state === 'recovering') return 'amber'
-  if (state === 'manual') return 'blue'
-  if (state === 'switching') return 'blue'
+  if (state === 'manual') return IS_GLASS ? 'amber' : 'blue'
+  if (state === 'switching') return IS_GLASS ? 'amber' : 'blue'
   if (state === 'breaker') return 'red'
   // 超限停机比熔断轻一档：只停了当班，不是整组都没法接
   if (state === 'limit_stop') return 'amber'
@@ -125,16 +128,31 @@ export function Ring({
   percent: number
   size?: number
   stroke?: number
-  tone?: 'accent' | 'amber' | 'red' | 'blue' | 'violet'
+  tone?: 'accent' | 'amber' | 'red' | 'blue' | 'violet' | 'green' | 'health-good' | 'health-warn' | 'health-bad'
   children?: ReactNode
   title?: string
 }) {
   const safe = Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0))
   const radius = (size - stroke) / 2
   const circumference = 2 * Math.PI * radius
+  const healthStops: Record<string, [string, string]> = {
+    'health-good': ['#52cf85', '#1fb85d'],
+    'health-warn': ['#ffd24a', '#f5b301'],
+    'health-bad': ['#ff8a7a', '#e5484d'],
+  }
+  const gradientId = useId().replace(/:/g, '')
+  const stops = healthStops[tone]
   return (
     <div className={`ring ${tone}`} style={{ width: size, height: size }} title={title}>
       <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} aria-hidden="true">
+        {stops && (
+          <defs>
+            <linearGradient id={gradientId} x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor={stops[0]} />
+              <stop offset="100%" stopColor={stops[1]} />
+            </linearGradient>
+          </defs>
+        )}
         <circle
           className="ring-track"
           cx={size / 2}
@@ -150,6 +168,7 @@ export function Ring({
           r={radius}
           strokeWidth={stroke}
           fill="none"
+          style={stops ? { stroke: `url(#${gradientId})` } : undefined}
           strokeLinecap="round"
           strokeDasharray={circumference}
           strokeDashoffset={circumference * (1 - safe / 100)}
@@ -186,7 +205,9 @@ export function Meter({
   // 进度条画到 100% 就顶格，但标签照报真实值（超配额时能读到 103.4%，别糊成 100.0%）
   const percent = Math.min(100, rawPercent)
   const thresholdPercent = Math.min(100, (threshold / base) * 100)
-  const tone = rawPercent >= thresholdPercent ? 'danger' : rawPercent >= thresholdPercent * 0.9 ? 'warn' : ''
+  const warnRatio = IS_GLASS ? 0.7 : 0.9
+  const tone =
+    rawPercent >= thresholdPercent ? 'danger' : rawPercent >= thresholdPercent * warnRatio ? 'warn' : ''
   const trackRef = useRef<HTMLDivElement>(null)
   const markRef = useRef<HTMLElement>(null)
 

@@ -950,6 +950,7 @@ func (s *Store) AddEvent(opts AddEventOpts) int64 {
 			}
 		}
 	}
+	s.EmitChange("events")
 	return eid
 }
 
@@ -981,6 +982,7 @@ func (s *Store) AddEventProgress(eventID int64, text string, once bool) {
 	}
 	encoded, _ := json.Marshal(steps)
 	_, _ = s.writeDB.Exec(`UPDATE events SET progress_json=? WHERE id=?`, string(encoded), eventID)
+	s.EmitChange("events")
 }
 
 func (s *Store) FinishEvent(eventID int64, status string, detail string) {
@@ -1002,6 +1004,7 @@ func (s *Store) FinishEvent(eventID int64, status string, detail string) {
 			status, now, eventID,
 		)
 	}
+	s.EmitChange("events")
 }
 
 func (s *Store) UpdateEvent(eventID int64, title, detail, kind, level string) {
@@ -1031,6 +1034,7 @@ func (s *Store) UpdateEvent(eventID int64, title, detail, kind, level string) {
 	}
 	args = append(args, eventID)
 	_, _ = s.writeDB.Exec(`UPDATE events SET `+strings.Join(sets, ", ")+` WHERE id=?`, args...)
+	s.EmitChange("events")
 }
 
 func (s *Store) RetargetEvent(eventID int64, pendingStatus, pendingKind string) {
@@ -1223,8 +1227,9 @@ func (s *Store) PruneEvents(retainDays int) {
 	flagDays := max(retainDays, 90)
 	_, _ = s.writeDB.Exec(`DELETE FROM runtime_flags WHERE created_at<?`, now-int64(flagDays)*86400)
 	_, _ = s.writeDB.Exec(`DELETE FROM shift_runs WHERE updated_at<?`, now-30*86400)
-	_, _ = s.writeDB.Exec(`DELETE FROM traffic_samples WHERE ts<?`, now-7*86400)
+	_, _ = s.writeDB.Exec(`DELETE FROM traffic_samples WHERE ts<?`, now-35*86400)
 	_, _ = s.writeDB.Exec(`DELETE FROM revoked_sessions WHERE expires_at<=?`, now)
+	s.CheckpointPassive()
 }
 
 func (s *Store) collectEvents(rows *sql.Rows) ([]Event, error) {

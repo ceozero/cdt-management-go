@@ -90,21 +90,41 @@ export function del<T>(path: string, timeoutMs?: number): Promise<T> {
   return api<T>(path, { method: 'DELETE', timeoutMs })
 }
 
-export async function fetchLatestRelease(repo: string): Promise<string> {
+export type LatestVersionInfo = {
+  label: string
+  shortSha?: string
+  isCommit: boolean
+}
+
+export async function fetchLatestRelease(repo: string): Promise<LatestVersionInfo> {
   const controller = new AbortController()
   const timer = window.setTimeout(() => controller.abort(), 5_000)
   try {
-    const response = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+    const commitResp = await fetch(`https://api.github.com/repos/${repo}/commits/main`, {
       headers: { Accept: 'application/vnd.github+json' },
       credentials: 'omit',
       cache: 'no-store',
       signal: controller.signal,
     })
-    const payload = (await response.json().catch(() => null)) as { tag_name?: unknown } | null
-    if (!response.ok || !payload || typeof payload.tag_name !== 'string') {
+    if (commitResp.ok) {
+      const data = (await commitResp.json().catch(() => null)) as { sha?: unknown } | null
+      if (data && typeof data.sha === 'string' && data.sha.length >= 7) {
+        const shortSha = data.sha.slice(0, 7)
+        return { label: `main@${shortSha}`, shortSha, isCommit: true }
+      }
+    }
+
+    const releaseResp = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+      headers: { Accept: 'application/vnd.github+json' },
+      credentials: 'omit',
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+    const payload = (await releaseResp.json().catch(() => null)) as { tag_name?: unknown } | null
+    if (!releaseResp.ok || !payload || typeof payload.tag_name !== 'string') {
       throw new Error('无法获取最新版本')
     }
-    return payload.tag_name
+    return { label: payload.tag_name, isCommit: false }
   } finally {
     window.clearTimeout(timer)
   }

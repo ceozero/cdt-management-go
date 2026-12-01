@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"math"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -45,6 +46,7 @@ type Config struct {
 	DryRun              bool
 	MockOpDelaySec      float64
 	LogLevel            string
+	TrustedProxies      []netip.Prefix
 }
 
 func LoadFromEnv() Config {
@@ -105,6 +107,8 @@ func Load(getenv func(string) string) Config {
 		logLevel = "info"
 	}
 
+	trustedProxies := parseTrustedProxies(getenv("CDT_TRUSTED_PROXIES"))
+
 	return Config{
 		DataDir:             dataDir,
 		DBPath:              filepath.Join(dataDir, "cdt-management.db"),
@@ -133,7 +137,54 @@ func Load(getenv func(string) string) Config {
 		DryRun:              dryRun,
 		MockOpDelaySec:      mockOpDelay,
 		LogLevel:            logLevel,
+		TrustedProxies:      trustedProxies,
 	}
+}
+
+func parseTrustedProxies(raw string) []netip.Prefix {
+	raw = strings.TrimSpace(raw)
+	if strings.EqualFold(raw, "none") || strings.EqualFold(raw, "off") {
+		return nil
+	}
+	if raw == "" {
+		raw = "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7"
+	}
+	var out []netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		s := strings.TrimSpace(part)
+		if s == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(s); err == nil {
+			out = append(out, p)
+			continue
+		}
+		if a, err := netip.ParseAddr(s); err == nil {
+			bits := 32
+			if a.Is6() {
+				bits = 128
+			}
+			out = append(out, netip.PrefixFrom(a, bits))
+		}
+	}
+	return out
+}
+
+func (c Config) IsTrustedProxy(addrStr string) bool {
+	if len(c.TrustedProxies) == 0 {
+		return false
+	}
+	ip, err := netip.ParseAddr(strings.TrimSpace(addrStr))
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap()
+	for _, p := range c.TrustedProxies {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c Config) ListenAddr() string {

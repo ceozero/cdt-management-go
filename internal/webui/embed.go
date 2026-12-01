@@ -52,6 +52,11 @@ func HandlerWithFS(sub fs.FS, bootFn BootSettingsFunc) http.Handler {
 				} else if ext == ".webp" {
 					w.Header().Set("Content-Type", "image/webp")
 				}
+				if isHashedAssetDir {
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				} else {
+					w.Header().Set("Cache-Control", "public, max-age=86400")
+				}
 				fileServer.ServeHTTP(w, r)
 				return
 			}

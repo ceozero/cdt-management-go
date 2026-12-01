@@ -243,6 +243,13 @@ func DefaultSettings(defaultReconcileInterval int) map[string]string {
 		"notify_on_limit_stop":    "1",
 		"notify_on_error":         "1",
 		"notify_on_keepalive":     "1",
+		"notify_on_spike":         "1",
+		"notify_on_billing_alert": "1",
+		"traffic_spike_gb_ph":     "0",
+		"preempt_advance_switch":  "1",
+		"billing_low_balance_cny": "0",
+		"billing_low_balance_usd": "0",
+		"billing_cost_limit":      "0",
 		"ddns_enabled":            "0",
 		"ddns_provider":           "cloudflare",
 		"ddns_cf_auth_mode":       "token",
@@ -277,14 +284,53 @@ func DefaultSettings(defaultReconcileInterval int) map[string]string {
 }
 
 type Store struct {
-	writeDB *sql.DB
-	readDB  *sql.DB
-	keyring *security.Keyring
-	clk     clock.Clock
-	eventMu sync.Mutex
+	dbPath    string
+	writeDB   *sql.DB
+	readDB    *sql.DB
+	keyring   *security.Keyring
+	clk       clock.Clock
+	eventMu   sync.Mutex
+	changeMu  sync.RWMutex
+	onChange  func(topic string)
+	restoreMu sync.Mutex
 
 	// Test hook to simulate revoked_sessions DB read error (for fail-closed auth test)
 	ForceRevokeCheckErr error
+}
+
+func (s *Store) SetOnChange(fn func(topic string)) {
+	s.changeMu.Lock()
+	s.onChange = fn
+	s.changeMu.Unlock()
+}
+
+func (s *Store) EmitChange(topic string) {
+	s.changeMu.RLock()
+	fn := s.onChange
+	s.changeMu.RUnlock()
+	if fn != nil {
+		fn(topic)
+	}
+}
+
+func openPools(dbPath string) (*sql.DB, *sql.DB, error) {
+	dsn := buildSQLiteDSN(dbPath)
+	writeDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open write sqlite: %w", err)
+	}
+	writeDB.SetMaxOpenConns(1)
+	writeDB.SetMaxIdleConns(1)
+
+	readDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		_ = writeDB.Close()
+		return nil, nil, fmt.Errorf("open read sqlite: %w", err)
+	}
+	maxReaders := max(4, runtime.NumCPU())
+	readDB.SetMaxOpenConns(maxReaders)
+	readDB.SetMaxIdleConns(maxReaders)
+	return writeDB, readDB, nil
 }
 
 func Open(dbPath string, keyring *security.Keyring, clk clock.Clock, defaultReconcileInterval int) (*Store, error) {
@@ -295,24 +341,13 @@ func Open(dbPath string, keyring *security.Keyring, clk clock.Clock, defaultReco
 		return nil, err
 	}
 
-	dsn := buildSQLiteDSN(dbPath)
-	writeDB, err := sql.Open("sqlite", dsn)
+	writeDB, readDB, err := openPools(dbPath)
 	if err != nil {
-		return nil, fmt.Errorf("open write sqlite: %w", err)
+		return nil, err
 	}
-	writeDB.SetMaxOpenConns(1)
-	writeDB.SetMaxIdleConns(1)
-
-	readDB, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		_ = writeDB.Close()
-		return nil, fmt.Errorf("open read sqlite: %w", err)
-	}
-	maxReaders := max(4, runtime.NumCPU())
-	readDB.SetMaxOpenConns(maxReaders)
-	readDB.SetMaxIdleConns(maxReaders)
 
 	s := &Store{
+		dbPath:  dbPath,
 		writeDB: writeDB,
 		readDB:  readDB,
 		keyring: keyring,
@@ -336,6 +371,58 @@ func buildSQLiteDSN(dbPath string) string {
 	return fmt.Sprintf("file:%s?%s", cleanPath, q.Encode())
 }
 
+func ensureColumn(db *sql.DB, table, column, ddl string) error {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == column {
+			found = true
+		}
+	}
+	_ = rows.Close()
+	if found {
+		return nil
+	}
+	_, err = db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + ddl)
+	return err
+}
+
+func (s *Store) applySchemaV2(now int64) error {
+	v2Cols := [][3]string{
+		{"servers", "ipv6_addr", "TEXT NOT NULL DEFAULT ''"},
+		{"servers", "max_monthly_cost", "REAL NOT NULL DEFAULT 0"},
+		{"servers", "health_check_mode", "TEXT NOT NULL DEFAULT ''"},
+		{"servers", "health_check_target", "TEXT NOT NULL DEFAULT ''"},
+		{"servers", "health_status", "TEXT NOT NULL DEFAULT ''"},
+		{"servers", "health_fail_streak", "INTEGER NOT NULL DEFAULT 0"},
+		{"servers", "health_checked_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"servers", "health_detail", "TEXT NOT NULL DEFAULT ''"},
+		{"servers", "spot_reclaim_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"dns_records", "record_type", "TEXT NOT NULL DEFAULT 'A'"},
+		{"dns_records", "last_ipv6", "TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, c := range v2Cols {
+		if err := ensureColumn(s.writeDB, c[0], c[1], c[2]); err != nil {
+			return fmt.Errorf("schema v2 column %s.%s: %w", c[0], c[1], err)
+		}
+	}
+	_, _ = s.writeDB.Exec(
+		`INSERT INTO schema_migrations(version, applied_at) VALUES(2, ?) ON CONFLICT(version) DO NOTHING`,
+		now,
+	)
+	return nil
+}
+
 func (s *Store) migrateAndSeed(defaultReconcileInterval int) error {
 	if _, err := s.writeDB.Exec(schemaV1); err != nil {
 		return fmt.Errorf("apply schema v1: %w", err)
@@ -345,6 +432,9 @@ func (s *Store) migrateAndSeed(defaultReconcileInterval int) error {
 		`INSERT INTO schema_migrations(version, applied_at) VALUES(1, ?) ON CONFLICT(version) DO NOTHING`,
 		now,
 	)
+	if err := s.applySchemaV2(now); err != nil {
+		return err
+	}
 
 	tx, err := s.writeDB.Begin()
 	if err != nil {
@@ -366,6 +456,14 @@ func (s *Store) migrateAndSeed(defaultReconcileInterval int) error {
 	return tx.Commit()
 }
 
+func (s *Store) CheckpointPassive() {
+	if s.writeDB == nil {
+		return
+	}
+	_, _ = s.writeDB.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+	_, _ = s.writeDB.Exec(`PRAGMA optimize`)
+}
+
 func (s *Store) Close() error {
 	var firstErr error
 	if s.readDB != nil {
@@ -374,6 +472,7 @@ func (s *Store) Close() error {
 		}
 	}
 	if s.writeDB != nil {
+		_, _ = s.writeDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 		if err := s.writeDB.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}

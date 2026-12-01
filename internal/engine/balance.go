@@ -92,6 +92,12 @@ func balanceReasonText(reason string) string {
 		return "首次指派"
 	case "traffic":
 		return "当班流量到阈值"
+	case "spot_reclaim":
+		return "收到抢占回收预告提前切换"
+	case "health_probe":
+		return "当班业务探针连续失联"
+	case "cost_limit":
+		return "当班当月账单触达熔断上限"
 	case "stall":
 		return "当班多次拉起未成功"
 	case "manual":
@@ -153,6 +159,15 @@ func leastBalanceCandidate(rows []balanceRow, exclude map[int64]bool) *balanceRo
 	var pool []balanceRow
 	for _, r := range rows {
 		if exclude[r.ID] || OverThreshold(r.Server) || r.TrafficUsed == nil {
+			continue
+		}
+		if r.SpotReclaimAt > 0 {
+			continue
+		}
+		if r.InstanceStatus == "Running" && store.NormalizeHealthMode(r.HealthCheckMode) != "" && r.HealthFailStreak >= HealthFailThreshold {
+			continue
+		}
+		if r.MaxMonthlyCost > 0 && r.MonthlyCost != nil && *r.MonthlyCost >= r.MaxMonthlyCost {
 			continue
 		}
 		pool = append(pool, r)
@@ -500,6 +515,24 @@ func (c *Coordinator) reconcileOneBalance(g store.BalanceGroup, cfg map[string]s
 		return c.balanceBegin(g, *st, rows, cfg, now, *pick, "traffic", !fast)
 	}
 
+	// Check 1b: Proactive handover on Spot Interruption Notice / Health Probe Failure / Monthly Cost Limit
+	if degraded, rCode, rText := c.IsDutyDegraded(duty.Server, cfg); degraded {
+		if !g.FailoverEnabled {
+			if rCode == "cost_limit" {
+				return c.balanceStopDuty(g, *st, rows, cfg, now, *duty)
+			}
+		} else {
+			excl := map[int64]bool{duty.ID: true}
+			pick := leastBalanceCandidate(rows, excl)
+			if pick != nil && c.CandidateHealthy(pick.Server, cfg) {
+				return c.balanceBegin(g, *st, rows, cfg, now, *pick, rCode, !fast)
+			}
+			if rCode == "cost_limit" {
+				return c.balanceNoCandidate(g, rows, cfg, now, excl, rText)
+			}
+		}
+	}
+
 	// Check 2: Duty offline
 	if duty.InstanceStatus == "Running" {
 		c.clearBalanceWait(gid, duty.ID)
@@ -840,6 +873,12 @@ func balanceSettleNote(g store.BalanceGroup, target balanceRow, prev *balanceRow
 		return fmt.Sprintf("手动触发：跳过差值与冷却，直接交给 %s（%.2f GB）", lbl, usedTarget)
 	case "traffic":
 		return fmt.Sprintf("当班已到阈值，改由 %s 接班（%.2f GB）", lbl, usedTarget)
+	case "spot_reclaim":
+		return fmt.Sprintf("当班收到抢占回收预告，已提前无损切给 %s（%.2f GB）", lbl, usedTarget)
+	case "health_probe":
+		return fmt.Sprintf("当班业务探针连续失联，已自动切给 %s（%.2f GB）", lbl, usedTarget)
+	case "cost_limit":
+		return fmt.Sprintf("当班当月账单触达熔断上限，改由 %s 接班（%.2f GB）", lbl, usedTarget)
 	case "stall":
 		return fmt.Sprintf("当班多次拉起未成功，改由 %s 接班（%.2f GB）", lbl, usedTarget)
 	case "restart":

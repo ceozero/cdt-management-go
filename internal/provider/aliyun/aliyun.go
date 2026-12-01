@@ -81,10 +81,47 @@ type Error struct {
 func (e *Error) Error() string { return e.Message }
 
 type InstanceInfo struct {
-	Status      string
-	StoppedMode string
-	PublicIP    string
-	RegionID    string
+	Status        string
+	StoppedMode   string
+	PublicIP      string
+	IPv6Addr      string
+	RegionID      string
+	SpotReclaimAt int64
+}
+
+type DiscoveredInstance struct {
+	InstanceID   string  `json:"instance_id"`
+	InstanceName string  `json:"instance_name"`
+	RegionID     string  `json:"region_id"`
+	PublicIP     string  `json:"public_ip"`
+	IPv6Addr     string  `json:"ipv6_addr"`
+	Status       string  `json:"status"`
+	StoppedMode  string  `json:"stopped_mode"`
+	ChargeType   string  `json:"charge_type"`
+	SpotStrategy string  `json:"spot_strategy"`
+	Site         string  `json:"site"`
+	QuotaGB      float64 `json:"quota_gb"`
+}
+
+var DefaultDiscoverRegions = []string{
+	"cn-hongkong",
+	"ap-southeast-1",
+	"ap-northeast-1",
+	"ap-northeast-2",
+	"ap-southeast-3",
+	"ap-southeast-5",
+	"us-west-1",
+	"us-east-1",
+	"eu-central-1",
+	"eu-west-1",
+	"cn-shenzhen",
+	"cn-guangzhou",
+	"cn-shanghai",
+	"cn-hangzhou",
+	"cn-beijing",
+	"cn-zhangjiakou",
+	"cn-chengdu",
+	"cn-qingdao",
 }
 
 type BalanceSnapshot struct {
@@ -102,6 +139,8 @@ type Client interface {
 	SDKReady() bool
 	GetTrafficGB(srv store.Server) (*float64, error)
 	GetInstance(srv store.Server) (InstanceInfo, error)
+	GetSpotInterruption(srv store.Server) (int64, error)
+	DiscoverInstances(akID, akSecret, site string, regions []string) ([]DiscoveredInstance, error)
 	StartInstance(srv store.Server) error
 	StopInstance(srv store.Server, mode string, fallback bool) (string, error)
 	GetAccountBalance(srv store.Server, force bool) (BalanceSnapshot, error)
@@ -204,15 +243,17 @@ func ECSDomain(region string) string {
 // ---------------------------------------------------------------------------
 
 type MockState struct {
-	Status       string
-	StoppedMode  string
-	PublicIP     string
-	Traffic      float64
-	Cost         float64
-	Balance      float64
-	Currency     string
-	PendingUntil float64
-	TargetStatus string
+	Status        string
+	StoppedMode   string
+	PublicIP      string
+	IPv6Addr      string
+	Traffic       float64
+	Cost          float64
+	Balance       float64
+	Currency      string
+	PendingUntil  float64
+	TargetStatus  string
+	SpotReclaimAt int64
 }
 
 type mockState = MockState
@@ -222,6 +263,12 @@ type cachedBalance struct {
 	snap BalanceSnapshot
 }
 
+type inflightBalance struct {
+	done chan struct{}
+	snap BalanceSnapshot
+	err  error
+}
+
 type RPCClient struct {
 	Scheme      string // "https" default (customizable in unit tests)
 	DryRun      bool
@@ -229,8 +276,9 @@ type RPCClient struct {
 	HTTP        *http.Client
 	Clk         clock.Clock
 
-	balMu    sync.Mutex
-	balCache map[string]cachedBalance
+	balMu       sync.Mutex
+	balCache    map[string]cachedBalance
+	balInflight map[string]*inflightBalance
 
 	mockMu sync.Mutex
 	mocks  map[string]*mockState
@@ -256,9 +304,10 @@ func NewClient(timeoutSec float64, dryRun bool, mockDelaySec float64, clk clock.
 			Timeout:   time.Duration(timeoutSec * float64(time.Second)),
 			Transport: transport,
 		},
-		Clk:      clk,
-		balCache: make(map[string]cachedBalance),
-		mocks:    make(map[string]*mockState),
+		Clk:         clk,
+		balCache:    make(map[string]cachedBalance),
+		balInflight: make(map[string]*inflightBalance),
+		mocks:       make(map[string]*mockState),
 	}
 }
 
@@ -311,6 +360,7 @@ func (c *RPCClient) ensureMockLocked(srv store.Server) *mockState {
 		Status:      "Stopped",
 		StoppedMode: "StopCharging",
 		PublicIP:    fmt.Sprintf("47.243.%d.%d", index, 20+index),
+		IPv6Addr:    fmt.Sprintf("240b:4000:93:%x::%x", index, 20+index),
 		Traffic:     math.Round(quota*0.42*100) / 100,
 		Cost:        math.Round(cost*100) / 100,
 		Balance:     math.Round(balance*100) / 100,
@@ -539,16 +589,66 @@ func (c *RPCClient) GetTrafficGB(srv store.Server) (*float64, error) {
 // ECS Describe / Start / Stop
 // ---------------------------------------------------------------------------
 
+func extractInstanceNetworkAndLocks(inst map[string]any) (pubIP string, ipv6 string, lockedRecycling bool) {
+	if eip, ok := inst["EipAddress"].(map[string]any); ok {
+		pubIP, _ = eip["IpAddress"].(string)
+	}
+	if strings.TrimSpace(pubIP) == "" {
+		if pubObj, ok := inst["PublicIpAddress"].(map[string]any); ok {
+			if ipArr, ok := pubObj["IpAddress"].([]any); ok && len(ipArr) > 0 {
+				pubIP, _ = ipArr[0].(string)
+			}
+		}
+	}
+	if nics, ok := inst["NetworkInterfaces"].(map[string]any); ok {
+		if nicArr, ok := nics["NetworkInterface"].([]any); ok {
+			for _, rawNic := range nicArr {
+				nic, _ := rawNic.(map[string]any)
+				if v6Sets, ok := nic["Ipv6Sets"].(map[string]any); ok {
+					if v6Arr, ok := v6Sets["Ipv6Set"].([]any); ok && len(v6Arr) > 0 {
+						if first, ok := v6Arr[0].(map[string]any); ok {
+							addr, _ := first["Ipv6Address"].(string)
+							if strings.TrimSpace(addr) != "" {
+								ipv6 = strings.TrimSpace(addr)
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if locks, ok := inst["OperationLocks"].(map[string]any); ok {
+		if lockArr, ok := locks["LockReason"].([]any); ok {
+			for _, lr := range lockArr {
+				m, _ := lr.(map[string]any)
+				reason, _ := m["LockReason"].(string)
+				if strings.EqualFold(strings.TrimSpace(reason), "Recycling") {
+					lockedRecycling = true
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(pubIP), strings.TrimSpace(ipv6), lockedRecycling
+}
+
 func (c *RPCClient) GetInstance(srv store.Server) (InstanceInfo, error) {
 	if c.DryRun {
 		c.mockMu.Lock()
 		st := c.ensureMockLocked(srv)
 		c.advanceMockLocked(st)
+		ip := st.PublicIP
+		ip6 := st.IPv6Addr
+		if strings.HasPrefix(st.Status, "Stop") {
+			ip6 = ""
+		}
 		info := InstanceInfo{
-			Status:      st.Status,
-			StoppedMode: st.StoppedMode,
-			PublicIP:    st.PublicIP,
-			RegionID:    srv.RegionID,
+			Status:        st.Status,
+			StoppedMode:   st.StoppedMode,
+			PublicIP:      ip,
+			IPv6Addr:      ip6,
+			RegionID:      srv.RegionID,
+			SpotReclaimAt: st.SpotReclaimAt,
 		}
 		c.mockMu.Unlock()
 		return info, nil
@@ -580,25 +680,221 @@ func (c *RPCClient) GetInstance(srv store.Server) (InstanceInfo, error) {
 	if strings.TrimSpace(regionID) == "" {
 		regionID, _ = inst["ZoneId"].(string)
 	}
-
-	var pubIP string
-	if eip, ok := inst["EipAddress"].(map[string]any); ok {
-		pubIP, _ = eip["IpAddress"].(string)
-	}
-	if strings.TrimSpace(pubIP) == "" {
-		if pubObj, ok := inst["PublicIpAddress"].(map[string]any); ok {
-			if ipArr, ok := pubObj["IpAddress"].([]any); ok && len(ipArr) > 0 {
-				pubIP, _ = ipArr[0].(string)
-			}
-		}
+	pubIP, ipv6, recycling := extractInstanceNetworkAndLocks(inst)
+	var reclaimAt int64
+	if recycling {
+		reclaimAt = c.Clk.Unix() + 60
 	}
 
 	return InstanceInfo{
-		Status:      strings.TrimSpace(status),
-		StoppedMode: strings.TrimSpace(stoppedMode),
-		PublicIP:    strings.TrimSpace(pubIP),
-		RegionID:    strings.TrimSpace(regionID),
+		Status:        strings.TrimSpace(status),
+		StoppedMode:   strings.TrimSpace(stoppedMode),
+		PublicIP:      pubIP,
+		IPv6Addr:      ipv6,
+		RegionID:      strings.TrimSpace(regionID),
+		SpotReclaimAt: reclaimAt,
 	}, nil
+}
+
+// GetSpotInterruption checks ECS DescribeInstanceHistoryEvents for scheduled spot reclamation or system stop notices.
+func (c *RPCClient) GetSpotInterruption(srv store.Server) (int64, error) {
+	if c.DryRun {
+		c.mockMu.Lock()
+		st := c.ensureMockLocked(srv)
+		at := st.SpotReclaimAt
+		c.mockMu.Unlock()
+		return at, nil
+	}
+	if strings.TrimSpace(srv.RegionID) == "" || strings.TrimSpace(srv.InstanceID) == "" {
+		return 0, nil
+	}
+	data, err := c.doRPC(srv, ECSDomain(srv.RegionID), srv.RegionID, ECSVersion, "DescribeInstanceHistoryEvents", map[string]string{
+		"InstanceId":          strings.TrimSpace(srv.InstanceID),
+		"EventCycleStatus.1":  "Scheduled",
+		"EventCycleStatus.2":  "Inquiring",
+		"InstanceEventType.1": "InstanceExpiration.Stop",
+		"InstanceEventType.2": "InstanceExpiration.Delete",
+		"InstanceEventType.3": "SystemMaintenance.Stop",
+		"InstanceEventType.4": "SystemFailure.Stop",
+		"InstanceEventType.5": "SystemFailure.Reboot",
+	})
+	if err != nil {
+		return 0, err
+	}
+	evSet, _ := data["InstanceSystemEventSet"].(map[string]any)
+	arr, _ := evSet["InstanceSystemEventType"].([]any)
+	for _, raw := range arr {
+		m, _ := raw.(map[string]any)
+		nb, _ := m["NotBefore"].(string)
+		if t, pErr := time.Parse(time.RFC3339, strings.TrimSpace(nb)); pErr == nil {
+			return t.Unix(), nil
+		}
+		if t, pErr := time.Parse("2006-01-02T15:04:05Z", strings.TrimSpace(nb)); pErr == nil {
+			return t.Unix(), nil
+		}
+		return c.Clk.Unix() + 300, nil
+	}
+	return 0, nil
+}
+
+// DiscoverInstances scans multiple Alibaba Cloud regions concurrently with bounded parallelism to list ECS instances.
+func (c *RPCClient) DiscoverInstances(akID, akSecret, site string, regions []string) ([]DiscoveredInstance, error) {
+	akID = strings.TrimSpace(akID)
+	akSecret = strings.TrimSpace(akSecret)
+	if akID == "" || akSecret == "" {
+		return nil, store.Validationf("请填写完整的 AccessKey ID 与 AccessKey Secret")
+	}
+	normSite := store.NormalizeSite(site)
+	if len(regions) == 0 {
+		regions = DefaultDiscoverRegions
+	}
+
+	if c.DryRun {
+		return []DiscoveredInstance{
+			{
+				InstanceID:   "i-j6cdiscoverhk01",
+				InstanceName: "hk-spot-edge-01",
+				RegionID:     "cn-hongkong",
+				PublicIP:     "47.243.88.101",
+				IPv6Addr:     "240b:4000:93:88::101",
+				Status:       "Running",
+				ChargeType:   "PostPaid",
+				SpotStrategy: "SpotAsPriceGo",
+				Site:         normSite,
+				QuotaGB:      200,
+			},
+			{
+				InstanceID:   "i-t4ndiscoversg02",
+				InstanceName: "sg-spot-edge-02",
+				RegionID:     "ap-southeast-1",
+				PublicIP:     "47.236.52.102",
+				IPv6Addr:     "240b:4000:94:52::102",
+				Status:       "Stopped",
+				StoppedMode:  "StopCharging",
+				ChargeType:   "PostPaid",
+				SpotStrategy: "SpotWithPriceLimit",
+				Site:         normSite,
+				QuotaGB:      200,
+			},
+			{
+				InstanceID:   "i-wz9discoversz03",
+				InstanceName: "sz-cdt-relay-03",
+				RegionID:     "cn-shenzhen",
+				PublicIP:     "120.79.16.103",
+				Status:       "Stopped",
+				StoppedMode:  "StopCharging",
+				ChargeType:   "PostPaid",
+				SpotStrategy: "NoSpot",
+				Site:         normSite,
+				QuotaGB:      20,
+			},
+		}, nil
+	}
+
+	probeSrv := store.Server{
+		AccessKeyID:     akID,
+		AccessKeySecret: akSecret,
+		Site:            normSite,
+	}
+
+	var (
+		mu      sync.Mutex
+		found   []DiscoveredInstance
+		authErr error
+		wg      sync.WaitGroup
+		sem     = make(chan struct{}, 6)
+	)
+
+	for _, rawReg := range regions {
+		reg := strings.TrimSpace(rawReg)
+		if reg == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(regionID string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			mu.Lock()
+			abort := authErr != nil
+			mu.Unlock()
+			if abort {
+				return
+			}
+
+			page := 1
+			for page <= 5 {
+				data, err := c.doRPC(probeSrv, ECSDomain(regionID), regionID, ECSVersion, "DescribeInstances", map[string]string{
+					"PageSize":   "50",
+					"PageNumber": strconv.Itoa(page),
+				})
+				if err != nil {
+					if ClassifyError(err) == "auth" {
+						mu.Lock()
+						if authErr == nil {
+							authErr = &Error{Message: "AccessKey 鉴权失败：" + BriefError(err), Kind: "auth"}
+						}
+						mu.Unlock()
+					}
+					return
+				}
+				instancesObj, _ := data["Instances"].(map[string]any)
+				arr, _ := instancesObj["Instance"].([]any)
+				if len(arr) == 0 {
+					break
+				}
+				var batch []DiscoveredInstance
+				for _, item := range arr {
+					inst, _ := item.(map[string]any)
+					iid, _ := inst["InstanceId"].(string)
+					if strings.TrimSpace(iid) == "" {
+						continue
+					}
+					name, _ := inst["InstanceName"].(string)
+					status, _ := inst["Status"].(string)
+					sm, _ := inst["StoppedMode"].(string)
+					ct, _ := inst["InstanceChargeType"].(string)
+					spot, _ := inst["SpotStrategy"].(string)
+					pubIP, ipv6, _ := extractInstanceNetworkAndLocks(inst)
+					batch = append(batch, DiscoveredInstance{
+						InstanceID:   strings.TrimSpace(iid),
+						InstanceName: strings.TrimSpace(name),
+						RegionID:     regionID,
+						PublicIP:     pubIP,
+						IPv6Addr:     ipv6,
+						Status:       strings.TrimSpace(status),
+						StoppedMode:  strings.TrimSpace(sm),
+						ChargeType:   strings.TrimSpace(ct),
+						SpotStrategy: strings.TrimSpace(spot),
+						Site:         normSite,
+						QuotaGB:      store.PoolQuotaGB(regionID),
+					})
+				}
+				mu.Lock()
+				found = append(found, batch...)
+				mu.Unlock()
+
+				totalCount := int(anyToFloat(data["TotalCount"]))
+				if page*50 >= totalCount {
+					break
+				}
+				page++
+			}
+		}(reg)
+	}
+	wg.Wait()
+
+	if authErr != nil && len(found) == 0 {
+		return nil, authErr
+	}
+	sort.Slice(found, func(i, j int) bool {
+		if found[i].RegionID != found[j].RegionID {
+			return found[i].RegionID < found[j].RegionID
+		}
+		return found[i].InstanceID < found[j].InstanceID
+	})
+	return found, nil
 }
 
 func (c *RPCClient) StartInstance(srv store.Server) error {
@@ -792,14 +1088,27 @@ func (c *RPCClient) GetAccountBalance(srv store.Server, force bool) (BalanceSnap
 		c.balMu.Unlock()
 		return cached.snap, nil
 	}
+	if flight, busy := c.balInflight[key]; busy {
+		c.balMu.Unlock()
+		<-flight.done
+		return flight.snap, flight.err
+	}
+	flight := &inflightBalance{done: make(chan struct{})}
+	c.balInflight[key] = flight
 	c.balMu.Unlock()
 
 	data, site, err := c.bssWithFallback(srv, "QueryAccountBalance", nil)
 	if err != nil {
-		return BalanceSnapshot{}, &Error{
+		retErr := &Error{
 			Message: "账户余额查询失败：" + BriefError(err),
 			Kind:    ClassifyError(err),
 		}
+		c.balMu.Lock()
+		flight.err = retErr
+		delete(c.balInflight, key)
+		close(flight.done)
+		c.balMu.Unlock()
+		return BalanceSnapshot{}, retErr
 	}
 
 	payload, _ := data["Data"].(map[string]any)
@@ -812,7 +1121,10 @@ func (c *RPCClient) GetAccountBalance(srv store.Server, force bool) (BalanceSnap
 	snap := BalanceSnapshot{Amount: amount, Currency: cur, Site: site}
 
 	c.balMu.Lock()
-	c.balCache[key] = cachedBalance{at: now, snap: snap}
+	c.balCache[key] = cachedBalance{at: c.Clk.UnixFloat(), snap: snap}
+	flight.snap = snap
+	delete(c.balInflight, key)
+	close(flight.done)
 	c.balMu.Unlock()
 	return snap, nil
 }

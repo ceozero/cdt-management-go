@@ -848,3 +848,38 @@ func DailyReport(servers []store.Server, timestamp string, brand ...string) Mess
 func FormatFloatClean(v float64) string {
 	return strconv.FormatFloat(v, 'g', -1, 64)
 }
+
+func TrafficSpike(s store.Server, rateGBPH, limitGBPH float64) Message {
+	title := TitleOf("流量突增预警", s.Label, "实例", "")
+	body := strings.Join([]string{
+		fmt.Sprintf("⚡ 实例：<b>%s</b>（<code>%s</code>）", escLabel(s), escInst(s)),
+		fmt.Sprintf("📈 实时流速：<b>%.2f GB/h</b>（告警线 %s GB/h）", rateGBPH, FormatFloatClean(limitGBPH)),
+		fmt.Sprintf("💾 当前累计：%.2f GB / 阈值 %s GB", usedVal(s), FormatFloatClean(s.ThresholdGB)),
+		"请检查是否存在异常流量消耗或代理泄露。",
+	}, "\n")
+	return makeMessage("traffic_spike", "⚡ <b>"+html.EscapeString(title)+"</b>", title, body)
+}
+
+func LowBalance(s store.Server, balance, threshold float64, currency string) Message {
+	title := TitleOf("账户余额不足", s.Label, "实例", "")
+	balPtr := &balance
+	thPtr := &threshold
+	body := strings.Join([]string{
+		fmt.Sprintf("💳 关联实例：<b>%s</b>（<code>%s</code>）", escLabel(s), escInst(s)),
+		fmt.Sprintf("⚠️ 可用余额：<b>%s</b>（低于预警线 %s）", fmtMoney(balPtr, currency), fmtMoney(thPtr, currency)),
+		"请及时充值以免按量/抢占实例欠费停机。",
+	}, "\n")
+	return makeMessage("billing_alert", "💳 <b>"+html.EscapeString(title)+"</b>", title, body)
+}
+
+func CostBreaker(s store.Server, cost, limit float64, currency, mode string) Message {
+	title := TitleOf("月账单熔断停机", s.Label, "实例", "")
+	costPtr := &cost
+	limPtr := &limit
+	body := strings.Join([]string{
+		fmt.Sprintf("🛑 实例：<b>%s</b>（<code>%s</code>）", escLabel(s), escInst(s)),
+		fmt.Sprintf("💰 当月费用：<b>%s</b>（触达熔断上限 %s）", fmtMoney(costPtr, currency), fmtMoney(limPtr, currency)),
+		fmt.Sprintf("🔒 动作：已执行%s", html.EscapeString(StopPhrase(mode))),
+	}, "\n")
+	return makeMessage("cost_breaker", "🛑 <b>"+html.EscapeString(title)+"</b>", title, body)
+}

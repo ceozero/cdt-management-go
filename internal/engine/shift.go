@@ -405,13 +405,28 @@ func (c *Coordinator) ReconcileShiftGroup(
 		return map[string]any{"group_id": gid, "skipped": "没有其他成员"}
 	}
 
-	// Step 1: Refresh duty & standby members
-	dutyErr := c.RefreshServerObj(&duty, withTraffic)
+	// Step 1: Refresh duty & standby members concurrently
+	var dutyErr error
+	otherErrs := make([]error, len(others))
+	allTargets := make([]*store.Server, 0, 1+len(others))
+	allTargets = append(allTargets, &duty)
+	for i := range others {
+		allTargets = append(allTargets, &others[i])
+	}
+	parallelFor(allTargets, DefaultPatrolPool, func(idx int, ptr *store.Server) {
+		err := c.RefreshServerObj(ptr, withTraffic)
+		if idx == 0 {
+			dutyErr = err
+		} else {
+			otherErrs[idx-1] = err
+		}
+	})
+
 	var healthyOthers []store.Server
 	unreadable := make(map[int64]bool)
 
 	for i := range others {
-		if mErr := c.RefreshServerObj(&others[i], withTraffic); mErr != nil {
+		if mErr := otherErrs[i]; mErr != nil {
 			unreadable[others[i].ID] = true
 			if !fast {
 				c.RecordReadError(others[i].ID, messages.Ev("状态巡检异常", messages.ObjMember(name, others[i].Label)), mErr, gid, tzName)
@@ -448,7 +463,7 @@ func (c *Coordinator) ReconcileShiftGroup(
 	if OverThreshold(duty) && g.FailoverEnabled {
 		var candidates []store.Server
 		for _, s := range healthyOthers {
-			if !OverThreshold(s) {
+			if c.CandidateHealthy(s, cfg) {
 				candidates = append(candidates, s)
 			}
 		}
@@ -521,6 +536,79 @@ func (c *Coordinator) ReconcileShiftGroup(
 		c.ClearShiftAwaiting(gid)
 		return c.handleShiftLimitStop(g, cfg, slotKey, duty, others, notifyEnabled)
 	}
+
+	// Step 2a: Proactive Handover on Spot Interruption Notice / Health Probe Failure / Monthly Cost Limit
+	if !failover {
+		if degraded, rCode, rText := c.IsDutyDegraded(duty, cfg); degraded {
+			if g.FailoverEnabled {
+				var candidates []store.Server
+				for _, s := range healthyOthers {
+					triedKey := fmt.Sprintf("failover_tried:%d:%s:%d", gid, slotKey, s.ID)
+					if !c.Store.GetFlag(triedKey) && c.CandidateHealthy(s, cfg) {
+						candidates = append(candidates, s)
+					}
+				}
+				if len(candidates) > 0 {
+					replacement := candidates[0]
+					for _, s := range candidates[1:] {
+						if UsedGB(s) < UsedGB(replacement) {
+							replacement = s
+						}
+					}
+					c.Store.SetFlag(fmt.Sprintf("failover_tried:%d:%s:%d", gid, slotKey, duty.ID))
+					evTitle := messages.Ev("当班异常，无损故障转移", messages.ObjDuty(name, duty.Label))
+					if rCode == "spot_reclaim" {
+						evTitle = messages.Ev("抢占回收预告，提前无损换班", messages.ObjDuty(name, duty.Label))
+					} else if rCode == "cost_limit" {
+						evTitle = messages.Ev("当班月费触顶，故障转移", messages.ObjDuty(name, duty.Label))
+					}
+					decisionEvent := c.Store.AddEvent(store.AddEventOpts{
+						Kind:     "shift_failover",
+						Title:    evTitle,
+						Detail:   fmt.Sprintf("先拉起接替 %s，就绪后再切 DNS 停旧机", replacement.Label),
+						Level:    "warning",
+						GroupID:  gid,
+						ServerID: replacement.ID,
+						Status:   "running",
+					})
+					c.Store.AddEventProgress(decisionEvent, fmt.Sprintf("%s：%s，改由 %s 无损接班", duty.Label, rText, replacement.Label), false)
+					var nextOthers []store.Server
+					for _, s := range others {
+						if s.ID != replacement.ID {
+							nextOthers = append(nextOthers, s)
+						}
+					}
+					nextOthers = append(nextOthers, duty)
+					others = nextOthers
+					failoverFrom = duty.ID
+					failoverReason = rCode
+					duty = replacement
+					failover = true
+					eventID = decisionEvent
+
+					if updatedRun, _ := c.Store.UpsertShiftRun(gid, slotKey, map[string]any{
+						"phase":           PhaseSwitching,
+						"stage":           "",
+						"event_id":        decisionEvent,
+						"started_at":      c.Clk.Unix(),
+						"duty_server_id":  duty.ID,
+						"failover":        1,
+						"failover_from":   failoverFrom,
+						"failover_reason": rCode,
+					}); updatedRun != nil {
+						run = updatedRun
+					}
+				} else if rCode == "cost_limit" {
+					c.ClearShiftAwaiting(gid)
+					return c.handleShiftBreaker(g, cfg, slotKey, duty, others, notifyEnabled, rText+"，且无可用接替成员")
+				}
+			} else if rCode == "cost_limit" {
+				c.ClearShiftAwaiting(gid)
+				return c.handleShiftBreaker(g, cfg, slotKey, duty, others, notifyEnabled, rText)
+			}
+		}
+	}
+
 	c.Store.ClearFlag(fmt.Sprintf("breaker:%d:%s", gid, slotKey))
 	c.Store.ClearFlag(fmt.Sprintf("limit_stop:%d:%s", gid, slotKey))
 
@@ -577,7 +665,7 @@ func (c *Coordinator) ReconcileShiftGroup(
 			var candidates []store.Server
 			for _, s := range healthyOthers {
 				triedKey := fmt.Sprintf("failover_tried:%d:%s:%d", gid, slotKey, s.ID)
-				if !c.Store.GetFlag(triedKey) && !OverThreshold(s) {
+				if !c.Store.GetFlag(triedKey) && c.CandidateHealthy(s, cfg) {
 					candidates = append(candidates, s)
 				}
 			}

@@ -3,6 +3,9 @@ export type SiteType = 'china' | 'international'
 /** 停机模式：节省停机（不计规格费）/ 普通停机（照常收规格费） */
 export type StopMode = 'StopCharging' | 'Stop'
 
+export type DnsRecordType = 'A' | 'AAAA' | 'DUAL'
+export type HealthCheckMode = '' | 'tcp' | 'http'
+
 /** 服务器被哪个自动化流程托管；null 表示闲散机器，可随时手动开关机 */
 export type Managed = {
   kind: 'keepalive' | 'group' | 'balance'
@@ -38,6 +41,7 @@ export type DnsTarget = {
   status: string
   running: boolean
   ip: string
+  ipv6?: string
   /** 换班组 / 均衡组专用：此刻当班那台叫什么 */
   duty?: string
 }
@@ -45,12 +49,15 @@ export type DnsTarget = {
 /** 一条域名记录 + 它绑给了谁 + 上次同步结果 */
 export type DnsRecord = {
   record: string
+  record_type?: DnsRecordType
   target: DnsTarget | null
   last_ip: string
+  last_ipv6?: string
   last_status: string
   last_at: number
   /** 目标现在在跑的话，应该解析到的 IP；没跑就是空串 */
   desired_ip: string
+  desired_ipv6?: string
   state: 'unbound' | 'idle' | 'pending' | 'synced' | 'error'
 }
 
@@ -81,13 +88,58 @@ export type Server = {
   /** 阿里云返回的真实停机模式（选了节省停机但规格不支持时会是 KeepCharging） */
   stopped_mode: string
   public_ip: string
+  ipv6_addr?: string
   traffic_checked_at: number
   status_checked_at: number
   secret_configured: boolean
   managed?: Managed | null
   billing: Billing
+  max_monthly_cost?: number
+  health_check_mode?: HealthCheckMode
+  health_check_target?: string
+  health_status?: string
+  health_fail_streak?: number
+  health_checked_at?: number
+  health_detail?: string
+  spot_reclaim_at?: number
   /** 绑定的 DNS 域名；空串 = 没占任何记录 */
   dns_record?: string
+}
+
+export type TrafficSamplePoint = {
+  ts: number
+  used: number
+  status: string
+}
+
+export type TrafficHistory = {
+  server_id: number
+  label: string
+  range: '24h' | '7d' | '30d'
+  quota_gb: number
+  threshold_gb: number
+  current_used_gb: number
+  delta_range_gb: number
+  delta_24h_gb: number
+  rate_gb_per_hour: number
+  remaining_gb: number
+  eta_hours: number | null
+  points: TrafficSamplePoint[]
+}
+
+export type DiscoveredInstance = {
+  instance_id: string
+  instance_name: string
+  region_id: string
+  public_ip: string
+  ipv6_addr: string
+  status: string
+  stopped_mode: string
+  charge_type: string
+  spot_strategy: string
+  site: SiteType
+  quota_gb: number
+  already_added: boolean
 }
 
 export type Keepalive = {
@@ -272,6 +324,13 @@ export type Settings = {
   notify_on_limit_stop: boolean
   notify_on_error: boolean
   notify_on_keepalive: boolean
+  notify_on_spike?: boolean
+  notify_on_billing_alert?: boolean
+  traffic_spike_gb_ph?: string
+  preempt_advance_switch?: boolean
+  billing_low_balance_cny?: string
+  billing_low_balance_usd?: string
+  billing_cost_limit?: string
   ddns: {
     enabled: boolean
     provider: string

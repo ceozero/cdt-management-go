@@ -119,3 +119,93 @@ func TestStoreSettingsServersCascadeAndEvents(t *testing.T) {
 		t.Fatalf("expected progress capped at %d, got %d", ProgressMaxSteps, len(ev.Progress))
 	}
 }
+
+func TestEncryptedBackupExportWrongPasswordAndLiveAtomicImport(t *testing.T) {
+	st, _ := newTestStore(t)
+
+	pwHash, err := security.HashPassword("AdminSecret123!")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	if _, err := st.InitializeAdmin("admin", pwHash); err != nil {
+		t.Fatalf("InitializeAdmin: %v", err)
+	}
+	if err := st.SetSettings(map[string]string{
+		"notify_tg_token": "998877:TG-SUPER-SECRET",
+		"ddns_cf_token":   "cf_live_token_abc",
+	}); err != nil {
+		t.Fatalf("SetSettings: %v", err)
+	}
+
+	maxCost := 35.5
+	hcMode := "tcp"
+	hcTarget := "443"
+	sid, err := st.UpsertServer(ServerUpsertInput{
+		Label:             "Tokyo-Spot-1",
+		AccessKeyID:       "LTAI5tTokyoKey01",
+		AccessKeySecret:   "SuperSecretSK_Tokyo_999",
+		RegionID:          "ap-northeast-1",
+		InstanceID:        "i-tokyo001",
+		MaxMonthlyCost:    &maxCost,
+		HealthCheckMode:   &hcMode,
+		HealthCheckTarget: &hcTarget,
+	})
+	if err != nil {
+		t.Fatalf("UpsertServer: %v", err)
+	}
+	_ = st.EnsureDNSRecordWithType("dual.example.com", "DUAL")
+	_ = st.BindDNSRecord("dual.example.com", "server", sid)
+
+	// Export password-encrypted backup
+	envelope, err := st.ExportEncryptedBackup("BackupPassphrase2026!")
+	if err != nil {
+		t.Fatalf("ExportEncryptedBackup: %v", err)
+	}
+
+	// Mutate live database AND rotate master key so current state diverges completely
+	if err := st.DeleteServer(sid); err != nil {
+		t.Fatalf("DeleteServer: %v", err)
+	}
+	newKey := make([]byte, 32)
+	for i := range newKey {
+		newKey[i] = byte(i + 1)
+	}
+	if err := st.keyring.ReplaceKey(newKey); err != nil {
+		t.Fatalf("ReplaceKey: %v", err)
+	}
+
+	// Wrong passphrase MUST fail without corrupting the live store
+	if _, err := st.ImportEncryptedBackup(envelope, "WrongPassphrase999!", 60); err == nil {
+		t.Fatal("expected ImportEncryptedBackup with wrong passphrase to fail")
+	}
+	if srvs, _ := st.ListServers(false); len(srvs) != 0 {
+		t.Fatalf("live store should still have 0 servers after failed import, got %d", len(srvs))
+	}
+
+	// Valid passphrase restores SQLite snapshot + original master.key atomically!
+	restoredAdmin, err := st.ImportEncryptedBackup(envelope, "BackupPassphrase2026!", 60)
+	if err != nil {
+		t.Fatalf("ImportEncryptedBackup: %v", err)
+	}
+	if restoredAdmin != "admin" {
+		t.Fatalf("restoredAdmin = %q, want admin", restoredAdmin)
+	}
+
+	restoredSrv, err := st.GetServer(sid, true)
+	if err != nil || restoredSrv == nil {
+		t.Fatalf("GetServer after restore: %v, %+v", err, restoredSrv)
+	}
+	if restoredSrv.AccessKeySecret != "SuperSecretSK_Tokyo_999" {
+		t.Fatalf("decrypted SK after restore = %q, want SuperSecretSK_Tokyo_999", restoredSrv.AccessKeySecret)
+	}
+	if restoredSrv.MaxMonthlyCost != 35.5 || restoredSrv.HealthCheckMode != "tcp" || restoredSrv.HealthCheckTarget != "443" {
+		t.Fatalf("V2 server fields lost after restore: %+v", restoredSrv)
+	}
+	if got := st.GetSetting("notify_tg_token", ""); got != "998877:TG-SUPER-SECRET" {
+		t.Fatalf("decrypted setting after restore = %q", got)
+	}
+	rec, _ := st.GetDNSRecord("dual.example.com")
+	if rec == nil || rec.RecordType != "DUAL" || rec.TargetID != sid {
+		t.Fatalf("DNS record after restore = %+v", rec)
+	}
+}

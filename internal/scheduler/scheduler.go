@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ceozero/cdt-management-go/internal/clock"
 	"github.com/ceozero/cdt-management-go/internal/config"
 	"github.com/ceozero/cdt-management-go/internal/engine"
 	"github.com/ceozero/cdt-management-go/internal/messages"
@@ -101,6 +102,20 @@ func (s *Scheduler) reconcileOffset() int {
 }
 
 func (s *Scheduler) waitUntil(ctx context.Context, deadline float64) {
+	if _, isReal := s.Coord.Clk.(clock.RealClock); isReal {
+		rem := deadline - s.Coord.Clk.UnixFloat()
+		if rem <= 0 {
+			return
+		}
+		timer := time.NewTimer(time.Duration(rem * float64(time.Second)))
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+		case <-s.wakeCh:
+		case <-timer.C:
+		}
+		return
+	}
 	for {
 		rem := deadline - s.Coord.Clk.UnixFloat()
 		if rem <= 0 {

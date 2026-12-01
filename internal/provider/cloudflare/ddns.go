@@ -147,8 +147,26 @@ func IsPublicIPv4(value string) bool {
 	return true
 }
 
+// IsPublicIPv6 validates that value is a publicly routable global unicast IPv6 address.
+func IsPublicIPv6(value string) bool {
+	addr, err := netip.ParseAddr(strings.TrimSpace(value))
+	if err != nil || !addr.Is6() || addr.Is4In6() {
+		return false
+	}
+	if addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return false
+	}
+	b := addr.As16()
+	// Exclude RFC 3849 documentation prefix 2001:db8::/32
+	if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8 {
+		return false
+	}
+	return true
+}
+
 type Client interface {
 	Sync(ip string, cfg map[string]string, record string, force bool, verify bool) Result
+	SyncRecordType(ip string, cfg map[string]string, record string, recordType string, force bool, verify bool) Result
 	Test(cfg map[string]string) Result
 }
 
@@ -246,9 +264,12 @@ func (c *HTTPClient) resolveZoneID(headers http.Header, cfg map[string]string, r
 	return payload.Result[0].ID, nil
 }
 
-func (c *HTTPClient) findRecord(headers http.Header, zoneID, record string) (string, string, bool, error) {
-	u := fmt.Sprintf("%s/zones/%s/dns_records?name=%s&type=A",
-		strings.TrimRight(c.BaseURL, "/"), url.PathEscape(zoneID), url.QueryEscape(record))
+func (c *HTTPClient) findRecord(headers http.Header, zoneID, record, recordType string) (string, string, bool, error) {
+	if recordType != "AAAA" {
+		recordType = "A"
+	}
+	u := fmt.Sprintf("%s/zones/%s/dns_records?name=%s&type=%s",
+		strings.TrimRight(c.BaseURL, "/"), url.PathEscape(zoneID), url.QueryEscape(record), recordType)
 	req, err := http.NewRequest(http.MethodGet, u, nil)
 	if err != nil {
 		return "", "", false, err
@@ -278,7 +299,44 @@ func (c *HTTPClient) findRecord(headers http.Header, zoneID, record string) (str
 	return "", "", false, nil
 }
 
+func (c *HTTPClient) createRecord(headers http.Header, zoneID, name, recordType, ip string, ttl int, proxied bool) (bool, string) {
+	bodyBytes, _ := json.Marshal(map[string]any{
+		"type":    recordType,
+		"name":    name,
+		"content": ip,
+		"ttl":     ttl,
+		"proxied": proxied,
+	})
+	postURL := fmt.Sprintf("%s/zones/%s/dns_records", strings.TrimRight(c.BaseURL, "/"), url.PathEscape(zoneID))
+	req, err := http.NewRequest(http.MethodPost, postURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return false, err.Error()
+	}
+	req.Header = headers.Clone()
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return false, err.Error()
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	var out struct {
+		Success bool `json:"success"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	if (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated) && out.Success {
+		return true, ""
+	}
+	return false, fmt.Sprintf("记录不存在且自动创建失败（HTTP %d）", resp.StatusCode)
+}
+
 func (c *HTTPClient) Sync(ip string, cfg map[string]string, record string, force bool, verify bool) Result {
+	return c.SyncRecordType(ip, cfg, record, "A", force, verify)
+}
+
+func (c *HTTPClient) SyncRecordType(ip string, cfg map[string]string, record string, recordType string, force bool, verify bool) Result {
+	if recordType != "AAAA" {
+		recordType = "A"
+	}
 	if cfg["ddns_enabled"] != "1" {
 		return Result{Status: StatusDisabled, IP: ip}
 	}
@@ -289,25 +347,36 @@ func (c *HTTPClient) Sync(ip string, cfg map[string]string, record string, force
 	if name == "" {
 		return Result{Status: StatusError, Detail: "记录名未配置", IP: ip}
 	}
-	if !IsPublicIPv4(ip) {
+	validIP := false
+	if recordType == "AAAA" {
+		validIP = IsPublicIPv6(ip)
+	} else {
+		validIP = IsPublicIPv4(ip)
+	}
+	if !validIP {
 		disp := ip
 		if disp == "" {
 			disp = "空"
 		}
-		return Result{Status: StatusInvalidIP, Detail: "IP=" + disp, IP: ip}
+		return Result{Status: StatusInvalidIP, Detail: recordType + "=" + disp, IP: ip}
+	}
+
+	lastKey := "ddns_last_ip"
+	if recordType == "AAAA" {
+		lastKey = "ddns_last_ipv6"
 	}
 
 	if c.DryRun {
-		prev := cfg["ddns_last_ip"]
+		prev := cfg[lastKey]
 		same := verify && !force && prev == ip
 		if same {
-			return Result{Status: StatusUnchanged, Detail: "IP 未变化", Changed: false, IP: ip, Previous: prev}
+			return Result{Status: StatusUnchanged, Detail: recordType + " 未变化", Changed: false, IP: ip, Previous: prev}
 		}
-		return Result{Status: StatusSynced, Detail: name + " → " + ip, Changed: true, IP: ip, Previous: prev}
+		return Result{Status: StatusSynced, Detail: name + " (" + recordType + ") → " + ip, Changed: true, IP: ip, Previous: prev}
 	}
 
-	if !force && !verify && cfg["ddns_last_ip"] == ip && strings.HasPrefix(cfg["ddns_last_status"], "✅") {
-		return Result{Status: StatusUnchanged, Detail: "IP 未变化", Changed: false, IP: ip, Previous: cfg["ddns_last_ip"]}
+	if !force && !verify && cfg[lastKey] == ip && strings.HasPrefix(cfg["ddns_last_status"], "✅") {
+		return Result{Status: StatusUnchanged, Detail: recordType + " 未变化", Changed: false, IP: ip, Previous: cfg[lastKey]}
 	}
 
 	headers, err := buildHeaders(cfg)
@@ -328,7 +397,7 @@ func (c *HTTPClient) Sync(ip string, cfg map[string]string, record string, force
 	var lastErr string
 	const attempts = 3
 	for attempt := 1; attempt <= attempts; attempt++ {
-		recID, current, found, fErr := c.findRecord(headers, zoneID, name)
+		recID, current, found, fErr := c.findRecord(headers, zoneID, name, recordType)
 		if fErr != nil {
 			lastErr = fErr.Error()
 			if attempt < attempts {
@@ -337,7 +406,17 @@ func (c *HTTPClient) Sync(ip string, cfg map[string]string, record string, force
 			continue
 		}
 		if !found {
-			lastErr = "记录不存在或查询失败"
+			if created, cErr := c.createRecord(headers, zoneID, name, recordType, ip, ttl, proxied); created {
+				return Result{
+					Status:   StatusSynced,
+					Detail:   name + " (" + recordType + ") → " + ip,
+					Changed:  true,
+					IP:       ip,
+					Previous: "",
+				}
+			} else {
+				lastErr = cErr
+			}
 			if attempt < attempts {
 				c.Clk.Sleep(time.Second)
 			}
@@ -345,11 +424,11 @@ func (c *HTTPClient) Sync(ip string, cfg map[string]string, record string, force
 		}
 
 		if verify && !force && current == ip {
-			return Result{Status: StatusUnchanged, Detail: "IP 未变化", Changed: false, IP: ip, Previous: current}
+			return Result{Status: StatusUnchanged, Detail: recordType + " 未变化", Changed: false, IP: ip, Previous: current}
 		}
 
 		bodyBytes, _ := json.Marshal(map[string]any{
-			"type":    "A",
+			"type":    recordType,
 			"name":    name,
 			"content": ip,
 			"ttl":     ttl,
@@ -417,9 +496,13 @@ func (c *HTTPClient) Test(cfg map[string]string) Result {
 			return Result{Status: StatusError, Detail: err.Error()}
 		}
 		zones = append(zones, zid)
-		_, _, found, err := c.findRecord(headers, zid, name)
+		_, _, found, err := c.findRecord(headers, zid, name, "A")
 		if err != nil {
 			return Result{Status: StatusError, Detail: err.Error()}
+		}
+		if !found {
+			_, _, found6, _ := c.findRecord(headers, zid, name, "AAAA")
+			found = found6
 		}
 		if !found {
 			missing = append(missing, name)

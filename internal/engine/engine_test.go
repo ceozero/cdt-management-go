@@ -13,6 +13,7 @@ import (
 	"github.com/ceozero/cdt-management-go/internal/messages"
 	"github.com/ceozero/cdt-management-go/internal/provider/aliyun"
 	"github.com/ceozero/cdt-management-go/internal/provider/cloudflare"
+	"github.com/ceozero/cdt-management-go/internal/provider/probe"
 	"github.com/ceozero/cdt-management-go/internal/security"
 	"github.com/ceozero/cdt-management-go/internal/store"
 )
@@ -387,4 +388,202 @@ func TestDNSExplicitMultiDomainCooldownAndShiftHold(t *testing.T) {
 		}
 	}
 	_ = clk
+}
+
+func TestSpotInterruptionAndHealthProbeProactiveHandover(t *testing.T) {
+	loc := time.FixedZone("UTC+8", 8*3600)
+	coord, clk, ali, _ := newTestCoordinator(t, time.Date(2026, 4, 17, 10, 0, 0, 0, loc))
+
+	// 1. ShiftGroup proactive zero-downtime handover on Spot Interruption Notice
+	s1 := addMockServer(t, coord, "Spot-A", "i-spota", "cn-hongkong")
+	s2 := addMockServer(t, coord, "Spot-B", "i-spotb", "cn-hongkong")
+	cycle := "day"
+	gid, err := coord.Store.UpsertShiftGroup(store.ShiftGroupInput{
+		Name:            "抢占无损换班组",
+		Enabled:         true,
+		FailoverEnabled: true,
+		Cycle:           &cycle,
+		Members: []store.ShiftMemberInput{
+			{ServerID: s1, Hours: 12, Enabled: true},
+			{ServerID: s2, Hours: 12, Enabled: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpsertShiftGroup: %v", err)
+	}
+	if _, err := coord.BootstrapShiftGroup(gid); err != nil {
+		t.Fatalf("BootstrapShiftGroup: %v", err)
+	}
+	g, _ := coord.Store.GetShiftGroup(gid)
+	duty, _, _ := coord.ActualDuty(*g, clk.UnixFloat())
+	otherID := s2
+	if duty.ServerID == s2 {
+		otherID = s1
+	}
+
+	// Trigger Spot Interruption Notice on current duty server!
+	dutySrv, _ := coord.Store.GetServer(duty.ServerID, true)
+	ali.SetMockState(*dutySrv, func(st *aliyun.MockState) {
+		st.SpotReclaimAt = clk.Unix() + 180
+	})
+	cfg, _ := coord.Store.GetSettings()
+	g, _ = coord.Store.GetShiftGroup(gid)
+	_ = coord.ReconcileShiftGroup(*g, cfg, clk.Now().In(loc), clk.UnixFloat(), false, false)
+
+	g, _ = coord.Store.GetShiftGroup(gid)
+	afterDuty, _, _ := coord.ActualDuty(*g, clk.UnixFloat())
+	if afterDuty.ServerID != otherID {
+		t.Fatalf("expected proactive spot handover from %d to %d, got %d", duty.ServerID, otherID, afterDuty.ServerID)
+	}
+
+	// 2. BalanceGroup proactive handover after 3 consecutive health probe failures
+	b1 := addMockServer(t, coord, "Probe-1", "i-prb1", "cn-hongkong")
+	b2 := addMockServer(t, coord, "Probe-2", "i-prb2", "cn-hongkong")
+	hcMode := "tcp"
+	hcTarget := "443"
+	_, _ = coord.Store.UpsertServer(store.ServerUpsertInput{
+		ID:                b1,
+		Label:             "Probe-1",
+		RegionID:          "cn-hongkong",
+		InstanceID:        "i-prb1",
+		HealthCheckMode:   &hcMode,
+		HealthCheckTarget: &hcTarget,
+	})
+	srvB1, _ := coord.Store.GetServer(b1, true)
+	srvB2, _ := coord.Store.GetServer(b2, true)
+	ali.SetMockState(*srvB1, func(st *aliyun.MockState) { st.Traffic = 10.0 })
+	ali.SetMockState(*srvB2, func(st *aliyun.MockState) { st.Traffic = 25.0 })
+
+	bgid, err := coord.Store.UpsertBalanceGroup(store.BalanceGroupInput{
+		Name:            "探针容灾均衡组",
+		Enabled:         true,
+		FailoverEnabled: true,
+		IntervalMinutes: 60,
+		DiffGB:          10.0,
+		MinDutyMinutes:  30,
+		Members: []store.BalanceMemberInput{
+			{ServerID: b1, OffAction: "stop", Enabled: true},
+			{ServerID: b2, OffAction: "stop", Enabled: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpsertBalanceGroup: %v", err)
+	}
+	_, _ = coord.BootstrapBalanceGroup(bgid, cfg)
+	bs, _ := coord.Store.GetBalanceState(bgid)
+	if bs.DutyServerID != b1 {
+		t.Fatalf("expected b1 initially on duty, got %d", bs.DutyServerID)
+	}
+
+	netPrb := coord.Probe.(*probe.NetProber)
+	netPrb.SetMockFailure(b1, "TCP :443 连接拒绝")
+	for range 3 {
+		clk.Advance(60 * time.Second)
+		coord.ReconcileBalanceAll(cfg)
+	}
+	bs, _ = coord.Store.GetBalanceState(bgid)
+	if bs.DutyServerID != b2 {
+		t.Fatalf("expected BalanceGroup to fail over to b2 after 3 probe failures, got %d", bs.DutyServerID)
+	}
+}
+
+func TestTrafficHistoryBurnRateSpikeAndBillingCostBreaker(t *testing.T) {
+	coord, clk, ali, ntf := newTestCoordinator(t, time.Date(2026, 4, 17, 10, 0, 0, 0, time.UTC))
+	maxCost := 25.0
+	sid, err := coord.Store.UpsertServer(store.ServerUpsertInput{
+		Label:           "Spike-Cost-Node",
+		AccessKeyID:     "LTAI_SPIKE",
+		AccessKeySecret: "SK_SPIKE",
+		RegionID:        "cn-hongkong",
+		InstanceID:      "i-spike1",
+		MaxMonthlyCost:  &maxCost,
+	})
+	if err != nil {
+		t.Fatalf("UpsertServer: %v", err)
+	}
+	_ = coord.Store.SetSettings(map[string]string{
+		"traffic_spike_gb_ph":     "10",
+		"billing_low_balance_cny": "100",
+		"notify_on_spike":         "1",
+		"notify_on_billing_alert": "1",
+	})
+
+	srv, _ := coord.Store.GetServer(sid, true)
+	_ = ali.StartInstance(*srv)
+	ali.SetMockState(*srv, func(st *aliyun.MockState) { st.Traffic = 20.0 })
+	_ = coord.RefreshServerObj(srv, true)
+
+	// Advance 30 minutes and add +15 GB (= 30 GB/h > 10 GB/h spike threshold!)
+	clk.Advance(30 * time.Minute)
+	ali.SetMockState(*srv, func(st *aliyun.MockState) { st.Traffic = 35.0 })
+	_ = coord.RefreshServerObj(srv, true)
+
+	hist, err := coord.ServerTrafficHistory(sid, "24h")
+	if err != nil || hist == nil {
+		t.Fatalf("ServerTrafficHistory: (%+v, %v)", hist, err)
+	}
+	if len(hist.Points) != 2 || hist.RateGBPerHour < 29.0 || hist.ETAHours == nil || *hist.ETAHours <= 0 {
+		t.Fatalf("unexpected traffic history stats: %+v", hist)
+	}
+	foundSpike := false
+	for _, m := range ntf.sent {
+		if m.Kind == "traffic_spike" && strings.Contains(m.Title, "实例：Spike-Cost-Node") {
+			foundSpike = true
+		}
+	}
+	if !foundSpike {
+		t.Fatalf("expected TrafficSpike notification, got %+v", ntf.sent)
+	}
+
+	// Trigger LowBalance (< 100 CNY) and CostBreaker (Cost 32.0 >= MaxMonthlyCost 25.0)
+	ali.SetMockState(*srv, func(st *aliyun.MockState) {
+		st.Balance = 45.0
+		st.Cost = 32.0
+		st.Currency = "CNY"
+	})
+	if _, err := coord.RefreshServerBilling(sid, true); err != nil {
+		t.Fatalf("RefreshServerBilling: %v", err)
+	}
+	cfg, _ := coord.Store.GetSettings()
+	coord.ReconcileIdleLimits(cfg, nil, nil)
+
+	srvAfter, _ := coord.Store.GetServer(sid, false)
+	if srvAfter.InstanceStatus != "Stopped" {
+		t.Fatalf("expected CostBreaker to stop server when monthly_cost (32) >= max_monthly_cost (25), got %s", srvAfter.InstanceStatus)
+	}
+	foundLowBal := false
+	for _, m := range ntf.sent {
+		if m.Kind == "billing_alert" {
+			foundLowBal = true
+		}
+	}
+	if !foundLowBal {
+		t.Fatalf("expected LowBalance / CostBreaker billing_alert notification, got %+v", ntf.sent)
+	}
+}
+
+func TestDualStackDNSSyncAAndAAAA(t *testing.T) {
+	coord, _, ali, _ := newTestCoordinator(t, time.Date(2026, 4, 17, 10, 0, 0, 0, time.UTC))
+	s1 := addMockServer(t, coord, "Dual-Node", "i-dual1", "cn-hongkong")
+	srv1, _ := coord.Store.GetServer(s1, true)
+	_ = ali.StartInstance(*srv1)
+	_ = coord.RefreshServerObj(srv1, true)
+
+	_ = coord.Store.SetSettings(map[string]string{
+		"ddns_enabled":  "1",
+		"ddns_cf_token": "cf_dry_tok",
+	})
+	cfg, _ := coord.Store.GetSettings()
+	name, err := coord.AddDNSRecordWithType("dual.example.com", "DUAL", cfg)
+	if err != nil {
+		t.Fatalf("AddDNSRecordWithType: %v", err)
+	}
+	freshCfg, _ := coord.Store.GetSettings()
+	if _, err := coord.BindDNS(name, DNSTargetServer, s1, freshCfg); err != nil {
+		t.Fatalf("BindDNS: %v", err)
+	}
+	row, _ := coord.Store.GetDNSRecord("dual.example.com")
+	if row == nil || row.RecordType != "DUAL" || row.LastIP == "" || row.LastIPv6 == "" {
+		t.Fatalf("expected DUAL DNS record to populate both LastIP and LastIPv6, got %+v", row)
+	}
 }

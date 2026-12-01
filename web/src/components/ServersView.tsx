@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import {
+  Activity,
   AlertTriangle,
   GripVertical,
   Globe2,
@@ -16,10 +17,14 @@ import {
   RefreshCw,
   Repeat,
   Scale,
+  ScanSearch,
   Server as ServerIcon,
+  ShieldAlert,
   Trash2,
+  TrendingUp,
 } from 'lucide-react'
 import { regionLabel } from '../regions'
+import { IS_GLASS } from '../skin'
 import {
   ownerActionHint,
   ownerBase,
@@ -61,6 +66,20 @@ function OwnerTag({ owner }: { owner: Managed | null }) {
     )
   }
   const duty = ownerDutyText(owner)
+  if (IS_GLASS) {
+    const plainGroup =
+      (owner.kind === 'group' || owner.kind === 'balance') && duty !== '当班'
+    return (
+      <span
+        className={`owner-tag ${ownerTone(owner)}${owner.active ? '' : ' paused'}${plainGroup ? ' as-site' : ''}`}
+        title={ownerLabel(owner)}
+      >
+        <OwnerIcon kind={ownerIcon(owner)} />
+        <span className="owner-tag-text">{ownerBase(owner)}</span>
+        {duty === '当班' && <span className="owner-duty">· 当班</span>}
+      </span>
+    )
+  }
   const asFree = duty === '非当班'
   return (
     <span
@@ -80,10 +99,14 @@ type Props = {
   owners: Map<number, Managed>
   busyId: number | null
   billingId: number | null
+  probingId?: number | null
   onAdd: () => void
+  onDiscover: () => void
   onEdit: (server: Server) => void
   onDelete: (server: Server) => void
   onRefresh: (server: Server) => void
+  onOpenTraffic: (server: Server) => void
+  onProbe: (server: Server) => void
   onAction: (server: Server, action: 'start' | 'stop') => void
   onAddToKeepalive: (server: Server) => void
   onBilling: (server: Server) => void
@@ -129,10 +152,14 @@ export default function ServersView({
   owners,
   busyId,
   billingId,
+  probingId,
   onAdd,
+  onDiscover,
   onEdit,
   onDelete,
   onRefresh,
+  onOpenTraffic,
+  onProbe,
   onAction,
   onAddToKeepalive,
   onBilling,
@@ -224,6 +251,9 @@ export default function ServersView({
               </button>
             </div>
           )}
+          <button className="btn" onClick={onDiscover}>
+            <ScanSearch size={14} /> 扫描导入
+          </button>
           <button className="btn primary" onClick={onAdd}>
             <Plus size={14} /> 添加实例
           </button>
@@ -277,9 +307,12 @@ export default function ServersView({
           owners={owners}
           busyId={busyId}
           billingId={billingId}
+          probingId={probingId}
           onEdit={onEdit}
           onDelete={onDelete}
           onRefresh={onRefresh}
+          onOpenTraffic={onOpenTraffic}
+          onProbe={onProbe}
           onAction={onAction}
           onAddToKeepalive={onAddToKeepalive}
           onBilling={onBilling}
@@ -290,8 +323,10 @@ export default function ServersView({
             const running = server.instance_status === 'Running'
             const owner = ownerOf(server)
             const busy = busyId === server.id
+            const probing = probingId === server.id
             const locked = !ownerManualFree(owner)
             const lockHint = ownerActionHint(owner, running)
+            const reclaiming = (server.spot_reclaim_at ?? 0) > 0
 
             return (
               <div
@@ -328,6 +363,11 @@ export default function ServersView({
                   <Badge tone={statusTone(server.instance_status)} pulse={running}>
                     {statusLabel(server.instance_status, server.stopped_mode)}
                   </Badge>
+                  {reclaiming && (
+                    <Badge tone="red" pulse>
+                      即将回收
+                    </Badge>
+                  )}
                   <strong title={server.label}>{server.label}</strong>
                   <div className="actions">
                     <button
@@ -368,8 +408,15 @@ export default function ServersView({
                 </div>
                 {/* 身份行②：公网 IP 靠左，地域靠右 */}
                 <div className="meta-line">
-                  <span className="addr-chip" title="公网 IP">
-                    {server.public_ip || '无公网 IP'}
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                    <span className="addr-chip" title="公网 IPv4">
+                      {server.public_ip || '无公网 IP'}
+                    </span>
+                    {server.ipv6_addr && (
+                      <span className="site-tag" title={`公网 IPv6：${server.ipv6_addr}`}>
+                        IPv6
+                      </span>
+                    )}
                   </span>
                   {/* 悬浮提示给英文地域代码（cn-hongkong 这种），排查时比中文名好对日志 */}
                   <span className="card-region meta-right" title={server.region_id}>
@@ -377,6 +424,52 @@ export default function ServersView({
                     {regionLabel(server.region_id)}
                   </span>
                 </div>
+
+                {(server.health_check_mode || (server.max_monthly_cost ?? 0) > 0) && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    {server.health_check_mode && (
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        style={{
+                          height: 22,
+                          padding: '0 8px',
+                          fontSize: 11,
+                          color:
+                            server.health_status === 'ok'
+                              ? 'var(--green)'
+                              : server.health_status === 'fail'
+                                ? 'var(--red)'
+                                : 'var(--muted)',
+                        }}
+                        disabled={probing}
+                        title={
+                          server.health_detail
+                            ? `${server.health_detail}（点击立即探活）`
+                            : '点击立即执行一次端口健康探针'
+                        }
+                        onClick={() => onProbe(server)}
+                      >
+                        {probing ? (
+                          <LoaderCircle size={11} className="spin" />
+                        ) : (
+                          <Activity size={11} />
+                        )}
+                        {server.health_status === 'ok'
+                          ? '探针正常'
+                          : server.health_status === 'fail'
+                            ? `探针失联×${server.health_fail_streak || 1}`
+                            : `待探活 (${server.health_check_mode.toUpperCase()})`}
+                      </button>
+                    )}
+                    {(server.max_monthly_cost ?? 0) > 0 && (
+                      <span className="site-tag" title="单机月账单触达该金额时自动停机或交接">
+                        <ShieldAlert size={10} style={{ verticalAlign: -1, marginRight: 3 }} />
+                        熔断线 {server.max_monthly_cost}
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 <Meter
                   used={server.traffic_used}
@@ -416,6 +509,14 @@ export default function ServersView({
                   <OwnerTag owner={owner} />
 
                   <div className="foot-actions">
+                    <button
+                      type="button"
+                      className="btn ghost icon sm"
+                      title="流量趋势与预测"
+                      onClick={() => onOpenTraffic(server)}
+                    >
+                      <TrendingUp size={13} />
+                    </button>
                     {!owner && (
                       <button className="btn ghost sm" onClick={() => onAddToKeepalive(server)}>
                         <Plus size={12} /> 加入保活
@@ -453,9 +554,12 @@ function ServerTable({
   owners,
   busyId,
   billingId,
+  probingId,
   onEdit,
   onDelete,
   onRefresh,
+  onOpenTraffic,
+  onProbe,
   onAction,
   onAddToKeepalive,
   onBilling,
@@ -464,9 +568,12 @@ function ServerTable({
   owners: Map<number, Managed>
   busyId: number | null
   billingId: number | null
+  probingId?: number | null
   onEdit: (server: Server) => void
   onDelete: (server: Server) => void
   onRefresh: (server: Server) => void
+  onOpenTraffic: (server: Server) => void
+  onProbe: (server: Server) => void
   onAction: (server: Server, action: 'start' | 'stop') => void
   onAddToKeepalive: (server: Server) => void
   onBilling: (server: Server) => void
@@ -474,13 +581,8 @@ function ServerTable({
   return (
     <div className="card server-table-card">
       <table className="server-table">
-        {/* 8 列：公网 IP 与域名并成一列（都是「怎么连上这台机器」的信息，上下两行比并排省一整列）。
-            列宽不再写死百分比 —— 定宽布局下 9 列挤在 1100 上下时每一列都会被省略号切掉，
-            改成按内容自然分配（见 styles.css 里 .server-table 的说明） */}
         <thead>
           <tr>
-            {/* 状态在实例名前面：一眼先看「跑没跑」，再认是哪台。
-                手机上这张表会按 data-label 重排，「实例」那一格永远排第一行（见 styles.css） */}
             <th>状态</th>
             <th>实例 / 实例 ID</th>
             <th>站点 / 地域</th>
@@ -496,20 +598,52 @@ function ServerTable({
             const running = server.instance_status === 'Running'
             const owner = owners.get(server.id) ?? server.managed ?? null
             const busy = busyId === server.id
+            const probing = probingId === server.id
             const locked = !ownerManualFree(owner)
+            const reclaiming = (server.spot_reclaim_at ?? 0) > 0
             return (
               <tr key={server.id}>
                 <td data-label="状态">
-                  {/* 状态与停机模式拆成两行：并排塞进一枚胶囊时「已停机 · 节省停机」
-                      比整列还宽，会溢出压到右边的站点/地域列上 */}
                   <div className="server-table-status">
                     <Badge tone={statusTone(server.instance_status)} pulse={running}>
                       {statusLabel(server.instance_status)}
                     </Badge>
+                    {reclaiming && (
+                      <Badge tone="red" pulse>
+                        即将回收
+                      </Badge>
+                    )}
                     {server.instance_status === 'Stopped' && stoppedModeLabel(server.stopped_mode) && (
                       <span className="server-table-status-sub">
                         {stoppedModeLabel(server.stopped_mode)}
                       </span>
+                    )}
+                    {server.health_check_mode && (
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        style={{
+                          height: 20,
+                          padding: '0 6px',
+                          fontSize: 10,
+                          color:
+                            server.health_status === 'ok'
+                              ? 'var(--green)'
+                              : server.health_status === 'fail'
+                                ? 'var(--red)'
+                                : 'var(--muted)',
+                        }}
+                        disabled={probing}
+                        title={server.health_detail || '点击立即探活'}
+                        onClick={() => onProbe(server)}
+                      >
+                        {probing ? <LoaderCircle size={10} className="spin" /> : <Activity size={10} />}
+                        {server.health_status === 'ok'
+                          ? '探针正常'
+                          : server.health_status === 'fail'
+                            ? '探针失联'
+                            : '待探活'}
+                      </button>
                     )}
                   </div>
                 </td>
@@ -528,8 +662,6 @@ function ServerTable({
                     </span>
                     <span className="server-table-cell">
                       <MapPin size={11} />
-                      {/* 地域名长度不一（中国香港 / 日本（东京）），列一窄就会顶到右边的公网 IP 上，
-                          这里交给省略号收尾，完整名字放 title */}
                       <span className="server-table-cell-text" title={regionLabel(server.region_id)}>
                         {regionLabel(server.region_id)}
                       </span>
@@ -537,13 +669,16 @@ function ServerTable({
                   </div>
                 </td>
                 <td data-label="IP / 域名">
-                  {/* 两行：上面公网 IP（这一行永远是重点），下面域名（没绑就是一条横杠）。
-                      并成一列后横向省下约 120px，正好让给左边的实例名。
-                      data-label 比表头的「IP / 域名」短一截 —— 手机上标签只有 68px，长了会压到数值 */}
                   <div className="server-table-net">
-                    <span className="addr-chip">{server.public_ip || '—'}</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      <span className="addr-chip">{server.public_ip || '—'}</span>
+                      {server.ipv6_addr && (
+                        <span className="site-tag" title={`IPv6：${server.ipv6_addr}`}>
+                          IPv6
+                        </span>
+                      )}
+                    </span>
                     <div className="server-table-dns">
-                      {/* 与卡片同一套数据：换班组绑定的域名只出现在当班那台 */}
                       {dnsRecords(server.dns_record).map((record) => (
                         <span className="dns-chip" key={record} title={record}>
                           <Globe2 size={10} />
@@ -578,6 +713,13 @@ function ServerTable({
                 </td>
                 <td data-label="操作">
                   <div className="server-table-actions">
+                    <button
+                      className="btn ghost icon sm"
+                      title="流量趋势与预测"
+                      onClick={() => onOpenTraffic(server)}
+                    >
+                      <TrendingUp size={13} />
+                    </button>
                     <button
                       className="btn ghost icon sm"
                       title="刷新状态"

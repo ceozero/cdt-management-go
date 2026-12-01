@@ -7,16 +7,10 @@ RUN npm ci --ignore-scripts
 COPY web ./
 RUN npm run build
 
-WORKDIR /src/web-glass
-COPY web-glass/package.json web-glass/package-lock.json ./
-RUN npm ci --ignore-scripts
-COPY web-glass ./
-RUN npm run build
-
 FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=1.8.6
+ARG VERSION=1.9.0
 ARG COMMIT=unknown
 ARG BUILT_AT=unknown
 
@@ -32,7 +26,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     -o /out/cdt-management ./cmd/cdt-management
 
 FROM alpine:3.21 AS runtime
-ARG VERSION=1.8.6
+ARG VERSION=1.9.0
 ARG COMMIT=unknown
 ARG BUILT_AT=unknown
 

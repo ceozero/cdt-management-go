@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react'
-import { ArrowRight, LoaderCircle, LockKeyhole, Repeat, TriangleAlert, UserCog } from 'lucide-react'
+import { ArrowRight, LoaderCircle, LockKeyhole, Repeat, ShieldCheck, TriangleAlert, UserCog } from 'lucide-react'
 import { post } from '../api'
+import { IS_GLASS } from '../skin'
 
 type Props = {
   mode: 'setup' | 'login'
@@ -50,7 +51,7 @@ export default function Auth({ mode, brand, onDone }: Props) {
       <form className="card auth-card" onSubmit={submit}>
         <div className="auth-brand">
           <div className="brand-mark">
-            <Repeat size={18} />
+            {IS_GLASS ? isSetup ? <ShieldCheck size={21} /> : <LockKeyhole size={20} /> : <Repeat size={18} />}
           </div>
           <div className="brand-text">
             <strong>{brand}</strong>

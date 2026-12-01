@@ -1,8 +1,8 @@
 import { useState } from 'react'
-import { Globe2, KeyRound, MapPin, Server, TriangleAlert } from 'lucide-react'
+import { Activity, Globe2, KeyRound, MapPin, Server, ShieldAlert, TriangleAlert } from 'lucide-react'
 import { post } from '../api'
 import { DEFAULT_REGION, GROUP_ORDER, poolOf, regionsFor } from '../regions'
-import type { Server as ServerType, SiteType, StopMode } from '../types'
+import type { HealthCheckMode, Server as ServerType, SiteType, StopMode } from '../types'
 import { Modal, Segmented } from './ui'
 import ConfirmDialog from './ConfirmDialog'
 
@@ -16,6 +16,12 @@ const STOP_MODE_OPTIONS: { value: StopMode; label: string }[] = [
   { value: 'Stop', label: '普通停机' },
 ]
 
+const HEALTH_MODE_OPTIONS: { value: HealthCheckMode; label: string }[] = [
+  { value: '', label: '关闭探针' },
+  { value: 'tcp', label: 'TCP 端口' },
+  { value: 'http', label: 'HTTP 路径' },
+]
+
 function groupedRegions(site: SiteType) {
   const allowed = regionsFor(site)
   return GROUP_ORDER.map((group) => ({
@@ -26,6 +32,7 @@ function groupedRegions(site: SiteType) {
 
 type Props = {
   server: ServerType | null
+  existingServers?: ServerType[]
   defaultThresholdPercent?: number
   onClose: () => void
   onSaved: (message: string) => void
@@ -33,16 +40,16 @@ type Props = {
 
 export default function ServerDialog({
   server,
+  existingServers = [],
   defaultThresholdPercent = 90,
   onClose,
   onSaved,
 }: Props) {
   const editing = Boolean(server && server.id)
-  // 配额默认按地域的流量包额度给（中国内地 20 GB、非中国内地 200 GB），但可以手改：
-  // 阿里以后调免费额度、或者账号单独谈过配额，都靠这一格。
-  // 编辑时用库里存的值，不会被地域默认值悄悄盖掉。
+  const reusableServers = existingServers.filter((s) => s.secret_configured && s.id !== server?.id)
   const initialRegion = server?.region_id ?? DEFAULT_REGION
   const initialQuota = server?.quota_gb ?? poolOf(initialRegion).quota
+  const [sourceServerId, setSourceServerId] = useState<number>(0)
   const [form, setForm] = useState(() => ({
     id: server?.id ?? 0,
     label: server?.label ?? '',
@@ -52,12 +59,14 @@ export default function ServerDialog({
     region_id: initialRegion,
     instance_id: server?.instance_id ?? '',
     quota_gb: initialQuota,
-    // 阈值自由设置，但不能超过配额；老数据超过时先压到配额上限，保存时不会被卡住
     threshold_gb: Math.min(
       server?.threshold_gb ?? Math.round((initialQuota * defaultThresholdPercent) / 100),
       initialQuota,
     ),
     stop_mode: (server?.stop_mode ?? 'StopCharging') as StopMode,
+    max_monthly_cost: server?.max_monthly_cost ?? 0,
+    health_check_mode: (server?.health_check_mode ?? '') as HealthCheckMode,
+    health_check_target: server?.health_check_target ?? '',
     remark: server?.remark ?? '',
   }))
   const [error, setError] = useState('')
@@ -132,17 +141,18 @@ export default function ServerDialog({
   // 只有新建时必须填 —— 星号两处都打，弹不弹提示按这个区分。
   function firstMissing(): { id: string; message: string } | null {
     if (!form.label.trim()) return { id: 'label', message: '请填写别名' }
-    if (!editing && !form.access_key_id.trim()) {
+    if (!editing && !sourceServerId && !form.access_key_id.trim()) {
       return { id: 'ak', message: '请填写 AccessKey ID' }
     }
-    if (!editing && !form.access_key_secret.trim()) {
+    if (!editing && !sourceServerId && !form.access_key_secret.trim()) {
       return { id: 'sk', message: '请填写 AccessKey Secret' }
     }
-    // 存量数据可能本来就没有实例 ID（列表里显示「未填实例 ID」）：
-    // 编辑这种老记录时不拦，否则连配额都改不了；但把已填的 ID 删空要拦住。
     const legacyWithoutId = editing && !(server?.instance_id ?? '').trim()
     if (!form.instance_id.trim() && !legacyWithoutId) {
       return { id: 'instance', message: '请填写实例 ID' }
+    }
+    if (form.health_check_mode && !form.health_check_target.trim()) {
+      return { id: 'hcTarget', message: '请填写健康探针目标端口或路径' }
     }
     return null
   }
@@ -183,7 +193,11 @@ export default function ServerDialog({
   async function submit() {
     setBusy(true)
     try {
-      await post('/api/v1/servers', { ...form, access_key_id: form.access_key_id.trim() })
+      await post('/api/v1/servers', {
+        ...form,
+        access_key_id: form.access_key_id.trim(),
+        source_server_id: !editing && sourceServerId > 0 ? sourceServerId : undefined,
+      })
       onSaved(editing ? '实例已更新' : '实例已添加')
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败')
@@ -261,36 +275,64 @@ export default function ServerDialog({
         </div>
       </div>
 
-      <div className="field">
-        <label htmlFor="ak">
-          <KeyRound size={12} /> AccessKey ID<span className="req" aria-hidden="true">*</span>
-        </label>
-        <input
-          id="ak"
-          aria-invalid={badField === 'ak'}
-          className="input mono"
-          value={form.access_key_id}
-          onChange={(event) => update('access_key_id', event.target.value)}
-          placeholder={editing ? server?.access_key_masked || '留空不修改' : 'LTAI5t…'}
-          autoComplete="off"
-        />
-      </div>
+      {!editing && reusableServers.length > 0 && (
+        <div className="field">
+          <label htmlFor="reuseCred">快捷复用已有实例凭据</label>
+          <select
+            id="reuseCred"
+            className="select"
+            value={sourceServerId}
+            onChange={(e) => {
+              const sid = Number(e.target.value)
+              setSourceServerId(sid)
+              const found = reusableServers.find((item) => item.id === sid)
+              if (found) changeSite(found.site)
+            }}
+          >
+            <option value={0}>不复用（手动填写新的 AccessKey）</option>
+            {reusableServers.map((s) => (
+              <option key={s.id} value={s.id}>
+                沿用「{s.label}」密钥（{s.access_key_masked}）
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
-      <div className="field">
-        <label htmlFor="sk">
-          <KeyRound size={12} /> AccessKey Secret<span className="req" aria-hidden="true">*</span>
-        </label>
-        <input
-          id="sk"
-          aria-invalid={badField === 'sk'}
-          className="input mono"
-          type="password"
-          value={form.access_key_secret}
-          onChange={(event) => update('access_key_secret', event.target.value)}
-          placeholder={editing ? '留空不修改' : '填写 AccessKey Secret'}
-          autoComplete="new-password"
-        />
-      </div>
+      {(!sourceServerId || editing) && (
+        <>
+          <div className="field">
+            <label htmlFor="ak">
+              <KeyRound size={12} /> AccessKey ID<span className="req" aria-hidden="true">*</span>
+            </label>
+            <input
+              id="ak"
+              aria-invalid={badField === 'ak'}
+              className="input mono"
+              value={form.access_key_id}
+              onChange={(event) => update('access_key_id', event.target.value)}
+              placeholder={editing ? server?.access_key_masked || '留空不修改' : 'LTAI5t…'}
+              autoComplete="off"
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="sk">
+              <KeyRound size={12} /> AccessKey Secret<span className="req" aria-hidden="true">*</span>
+            </label>
+            <input
+              id="sk"
+              aria-invalid={badField === 'sk'}
+              className="input mono"
+              type="password"
+              value={form.access_key_secret}
+              onChange={(event) => update('access_key_secret', event.target.value)}
+              placeholder={editing ? '留空不修改' : '填写 AccessKey Secret'}
+              autoComplete="new-password"
+            />
+          </div>
+        </>
+      )}
 
       <div className="field">
         <label htmlFor="instance">
@@ -349,15 +391,62 @@ export default function ServerDialog({
         </div>
       </div>
 
+      <div className="grid-2">
+        <div className="field">
+          <label htmlFor="maxCost">
+            <ShieldAlert size={12} /> 单机月账单熔断线（0=不限）
+          </label>
+          <input
+            id="maxCost"
+            className="input"
+            type="number"
+            min={0}
+            step="0.5"
+            value={form.max_monthly_cost}
+            onChange={(event) => update('max_monthly_cost', Math.max(0, Number(event.target.value) || 0))}
+            placeholder="0 表示不单独限制"
+          />
+          <div className="hint">当月产生费用达到该值时自动停机（编组内自动切换备机）。</div>
+        </div>
+        <div className="field">
+          <label htmlFor="remark">备注</label>
+          <input
+            id="remark"
+            className="input"
+            value={form.remark}
+            onChange={(event) => update('remark', event.target.value)}
+            placeholder="可选"
+          />
+        </div>
+      </div>
+
       <div className="field">
-        <label htmlFor="remark">备注</label>
-        <input
-          id="remark"
-          className="input"
-          value={form.remark}
-          onChange={(event) => update('remark', event.target.value)}
-          placeholder="可选"
+        <label>
+          <Activity size={12} /> 业务端口真实健康探活
+        </label>
+        <Segmented
+          value={form.health_check_mode}
+          options={HEALTH_MODE_OPTIONS}
+          onChange={(value) => update('health_check_mode', value)}
         />
+        {form.health_check_mode && (
+          <input
+            id="hcTarget"
+            aria-invalid={badField === 'hcTarget'}
+            className="input mono"
+            style={{ marginTop: 8 }}
+            value={form.health_check_target}
+            onChange={(event) => update('health_check_target', event.target.value)}
+            placeholder={
+              form.health_check_mode === 'tcp'
+                ? '例如 443 或 22'
+                : '例如 8080/health 或 https://443/'
+            }
+          />
+        )}
+        <div className="hint">
+          避免「ECS 显示运行中，但机内服务挂死或端口不通」：连续 3 次探活失败后，换班组/均衡组会自动切到备机。探针仅连接实例自身公网 IP。
+        </div>
       </div>
 
       {error && (

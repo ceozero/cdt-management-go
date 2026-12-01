@@ -22,7 +22,6 @@ jobs:
       - name: Build Dual-Skin Frontend
         run: |
           cd web && npm ci --ignore-scripts && npm run build
-          cd ../web-glass && npm ci --ignore-scripts && npm run build
       - uses: actions/setup-go@v5
         with:
           go-version-file: 'go.mod'

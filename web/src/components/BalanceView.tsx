@@ -11,6 +11,7 @@ import {
   Zap,
 } from 'lucide-react'
 import type { BalanceGroup } from '../types'
+import { IS_GLASS } from '../skin'
 import { currentTs } from '../time'
 import { Badge, Empty, Meter, statusLabel, statusTone } from './ui'
 
@@ -120,16 +121,20 @@ export default function BalanceView({
             return (
               <div className="card card-pad" key={group.id}>
                 <div className="group-head">
-                  <Scale size={16} style={{ color: 'var(--blue)' }} />
+                  {IS_GLASS ? (
+                    <Scale size={16} className="group-icon balance" />
+                  ) : (
+                    <Scale size={16} style={{ color: 'var(--blue)' }} />
+                  )}
                   <h3>{group.name}</h3>
-                  <Badge tone={badge.tone} pulse={badge.pulse}>
+                  <Badge tone={badge.tone} pulse={badge.pulse} className={IS_GLASS ? 'badge-balance' : ''}>
                     {badge.text}
                   </Badge>
                   {countdownOf('head')}
                   {!group.failover_enabled && <Badge tone="gray">故障转移关闭</Badge>}
                   <div className="group-actions">
                     <button
-                      className="btn sm switch-btn"
+                      className={IS_GLASS ? 'btn primary sm switch-btn balance-switch' : 'btn sm switch-btn'}
                       title="立即交给当前累计用得最少的成员，不等评估点"
                       disabled={busyId === group.id}
                       onClick={() => onSwitch(group)}
@@ -180,7 +185,7 @@ export default function BalanceView({
                   )}
                   {countdownOf('meta')}
                   <span style={{ marginLeft: 'auto' }}>
-                    当班 <b style={{ color: 'var(--blue)' }}>{duty?.label ?? '—'}</b>
+                    当班 <b style={IS_GLASS ? undefined : { color: 'var(--blue)' }}>{duty?.label ?? '—'}</b>
                   </span>
                 </div>
 

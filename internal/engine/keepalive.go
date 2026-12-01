@@ -116,6 +116,14 @@ func (c *Coordinator) ReconcileKeepalives(cfg map[string]string, now time.Time, 
 			continue
 		}
 
+		if c.CostOverLimit(*srv, cfg) {
+			_, _ = c.StopServerByPref(*srv)
+			_ = c.Store.SetKeepaliveEnabled(item.ID, false)
+			c.closeKeepaliveEvent(sid, srv.Label, "月度账单已达熔断上限，已停机并暂停保活")
+			results = append(results, map[string]any{"keepalive": sid, "cost_limit": true})
+			continue
+		}
+
 		limitFlag := fmt.Sprintf("limit_stop:%s:%d", messages.ScopeKeepalive, sid)
 		if OverThreshold(*srv) {
 			if c.limitStopServer(sid, *srv, cfg, messages.ScopeKeepalive) {
@@ -175,14 +183,24 @@ func (c *Coordinator) ReconcileIdleLimits(cfg map[string]string, grouped map[int
 		tzName = "Asia/Shanghai"
 	}
 
-	var results []map[string]any
+	var targets []store.Server
 	for i := range servers {
 		srv := servers[i]
 		if grouped[srv.ID] || keepaliveIDs[srv.ID] {
 			continue
 		}
-		if err := c.RefreshServerObj(&srv, true); err != nil {
-			c.RecordReadError(srv.ID, messages.Ev("状态巡检异常", messages.ObjServer(srv.Label)), err, 0, tzName)
+		targets = append(targets, srv)
+	}
+	errs := make([]error, len(targets))
+	parallelFor(targets, DefaultPatrolPool, func(idx int, _ store.Server) {
+		errs[idx] = c.RefreshServerObj(&targets[idx], true)
+	})
+
+	var results []map[string]any
+	for i := range targets {
+		srv := targets[i]
+		if errs[i] != nil {
+			c.RecordReadError(srv.ID, messages.Ev("状态巡检异常", messages.ObjServer(srv.Label)), errs[i], 0, tzName)
 			continue
 		}
 		c.RecordReadRecovered(srv.ID, messages.Ev("状态巡检已恢复", messages.ObjServer(srv.Label)), tzName)

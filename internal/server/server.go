@@ -1,6 +1,8 @@
 package server
 
 import (
+	"compress/gzip"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -31,7 +33,9 @@ type Server struct {
 	Keyring *security.Keyring
 	Coord   *engine.Coordinator
 	Clk     clock.Clock
-	WebFS   fs.FS // optional override for unit tests; nil uses embedded static FS
+	WebFS   fs.FS  // optional override for unit tests; nil uses embedded static FS
+	OnWake  func() // optional callback to wake background scheduler immediately
+	sse     *sseBroker
 	limiter *loginRateLimiter
 	mux     *http.ServeMux
 }
@@ -40,17 +44,34 @@ func New(cfg config.Config, st *store.Store, kr *security.Keyring, coord *engine
 	if clk == nil {
 		clk = clock.RealClock{}
 	}
+	broker := newSSEBroker()
+	if st != nil {
+		st.SetOnChange(broker.Publish)
+	}
 	s := &Server{
 		Cfg:     cfg,
 		Store:   st,
 		Keyring: kr,
 		Coord:   coord,
 		Clk:     clk,
+		sse:     broker,
 		limiter: newLoginRateLimiter(clk),
 		mux:     http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
+}
+
+func (s *Server) CloseStreams() {
+	if s.sse != nil {
+		s.sse.CloseAll()
+	}
+}
+
+func (s *Server) WakeScheduler() {
+	if s.OnWake != nil {
+		s.OnWake()
+	}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -60,6 +81,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusInternalServerError, "internal_error", "服务器内部错误，请查看日志")
 		}
 	}()
+	setSecurityHeaders(w)
+	if shouldGzipRequest(r) {
+		gz := gzipPool.Get().(*gzip.Writer)
+		gz.Reset(w)
+		gw := &gzipResponseWriter{ResponseWriter: w, gz: gz}
+		defer func() {
+			if !gw.bypass && gw.wroteHeader {
+				_ = gz.Close()
+			}
+			gzipPool.Put(gz)
+		}()
+		s.mux.ServeHTTP(gw, r)
+		return
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -67,18 +102,17 @@ func (s *Server) isInitialized() bool {
 	return s.Store.GetSetting("initialized", "0") == "1"
 }
 
-func decodeJSONBody(r *http.Request) (map[string]any, error) {
+func decodeJSONBodyLimit(r *http.Request, maxBodyBytes int64) (map[string]any, error) {
 	if r.Body == nil {
 		return map[string]any{}, nil
 	}
 	defer r.Body.Close()
-	const maxBodyBytes = 2 << 20
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	if err != nil {
 		return nil, store.Validationf("读取请求体失败")
 	}
-	if len(raw) > maxBodyBytes {
-		return nil, store.Validationf("请求体过大（超过 2 MB）")
+	if int64(len(raw)) > maxBodyBytes {
+		return nil, store.Validationf("请求体过大")
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return map[string]any{}, nil
@@ -92,6 +126,10 @@ func decodeJSONBody(r *http.Request) (map[string]any, error) {
 		out = map[string]any{}
 	}
 	return out, nil
+}
+
+func decodeJSONBody(r *http.Request) (map[string]any, error) {
+	return decodeJSONBodyLimit(r, 2<<20)
 }
 
 func (s *Server) adminGET(pattern string, fn func(w http.ResponseWriter, r *http.Request, user string) error) {
@@ -190,7 +228,7 @@ func (s *Server) registerRoutes() {
 
 	// -- Auth -----------------------------------------------------------
 	s.mux.HandleFunc("POST /api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
-		keys := clientKeys(r)
+		keys := s.clientKeys(r)
 		if s.limiter.RateLimited(keys) {
 			w.Header().Set("Retry-After", "300")
 			handleErr(w, httpError(http.StatusTooManyRequests, "尝试过于频繁，请 5 分钟后再试"))
@@ -384,7 +422,8 @@ func (s *Server) registerRoutes() {
 			}
 			threshPtr = &th
 		}
-		var sitePtr, stopModePtr *string
+		var sitePtr, stopModePtr, hcModePtr, hcTargetPtr *string
+		var maxCostPtr *float64
 		if sRaw, ok := payload["site"]; ok && sRaw != nil {
 			str := asString(sRaw)
 			sitePtr = &str
@@ -393,24 +432,220 @@ func (s *Server) registerRoutes() {
 			str := asString(smRaw)
 			stopModePtr = &str
 		}
+		if mcRaw, ok := payload["max_monthly_cost"]; ok && mcRaw != nil {
+			if strings.TrimSpace(asString(mcRaw)) == "" {
+				z := 0.0
+				maxCostPtr = &z
+			} else {
+				mc, err := asFloatStrict(mcRaw, "月度费用上限")
+				if err != nil {
+					return err
+				}
+				maxCostPtr = &mc
+			}
+		}
+		if hmRaw, ok := payload["health_check_mode"]; ok && hmRaw != nil {
+			str := asString(hmRaw)
+			hcModePtr = &str
+		}
+		if htRaw, ok := payload["health_check_target"]; ok && htRaw != nil {
+			str := asString(htRaw)
+			hcTargetPtr = &str
+		}
+
+		akID := strings.TrimSpace(asString(payload["access_key_id"]))
+		akSec := strings.TrimSpace(asString(payload["access_key_secret"]))
+		if id == 0 && akSec == "" {
+			if srcID, err := asIntStrict(payload["source_server_id"], "凭据来源实例"); err == nil && srcID > 0 {
+				srcSrv, gErr := s.Store.GetServer(int64(srcID), true)
+				if gErr != nil {
+					return gErr
+				}
+				if srcSrv == nil || !srcSrv.SecretConfigured {
+					return store.Validationf("选择的凭据来源服务器不存在或未配置密钥")
+				}
+				akID = srcSrv.AccessKeyID
+				akSec = srcSrv.AccessKeySecret
+				if sitePtr == nil {
+					st := srcSrv.Site
+					sitePtr = &st
+				}
+			}
+		}
 
 		savedID, err := s.Store.UpsertServer(store.ServerUpsertInput{
-			ID:              id,
-			Label:           asString(payload["label"]),
-			AccessKeyID:     asString(payload["access_key_id"]),
-			AccessKeySecret: asString(payload["access_key_secret"]),
-			RegionID:        asString(payload["region_id"]),
-			Site:            sitePtr,
-			InstanceID:      asString(payload["instance_id"]),
-			QuotaGB:         quotaPtr,
-			ThresholdGB:     threshPtr,
-			Remark:          asString(payload["remark"]),
-			StopMode:        stopModePtr,
+			ID:                id,
+			Label:             asString(payload["label"]),
+			AccessKeyID:       akID,
+			AccessKeySecret:   akSec,
+			RegionID:          asString(payload["region_id"]),
+			Site:              sitePtr,
+			InstanceID:        asString(payload["instance_id"]),
+			QuotaGB:           quotaPtr,
+			ThresholdGB:       threshPtr,
+			Remark:            asString(payload["remark"]),
+			StopMode:          stopModePtr,
+			MaxMonthlyCost:    maxCostPtr,
+			HealthCheckMode:   hcModePtr,
+			HealthCheckTarget: hcTargetPtr,
 		})
 		if err != nil {
 			return err
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"id": savedID})
+		return nil
+	})
+
+	s.adminMutate("POST /api/v1/servers/discover", func(w http.ResponseWriter, r *http.Request, _ string) error {
+		payload, err := decodeJSONBody(r)
+		if err != nil {
+			return err
+		}
+		akID := strings.TrimSpace(asString(payload["access_key_id"]))
+		akSec := strings.TrimSpace(asString(payload["access_key_secret"]))
+		site := strings.TrimSpace(asString(payload["site"]))
+		if srcRaw, ok := payload["source_server_id"]; ok && srcRaw != nil && asString(srcRaw) != "" {
+			if srcID, sErr := asIntStrict(srcRaw, "凭据来源实例"); sErr == nil && srcID > 0 {
+				srcSrv, gErr := s.Store.GetServer(int64(srcID), true)
+				if gErr != nil {
+					return gErr
+				}
+				if srcSrv == nil || !srcSrv.SecretConfigured {
+					return store.Validationf("所选凭据来源实例不存在或密钥无效")
+				}
+				akID = srcSrv.AccessKeyID
+				akSec = srcSrv.AccessKeySecret
+				if site == "" {
+					site = srcSrv.Site
+				}
+			}
+		}
+		var regions []string
+		if rArr, ok := payload["regions"].([]any); ok {
+			for _, v := range rArr {
+				if rs := strings.TrimSpace(asString(v)); rs != "" {
+					regions = append(regions, rs)
+				}
+			}
+		}
+
+		discovered, err := s.Coord.Aliyun.DiscoverInstances(akID, akSec, site, regions)
+		if err != nil {
+			return err
+		}
+		existing, _ := s.Store.ListServers(false)
+		known := make(map[string]bool, len(existing))
+		for _, ex := range existing {
+			known[strings.ToLower(strings.TrimSpace(ex.RegionID)+":"+strings.TrimSpace(ex.InstanceID))] = true
+		}
+
+		items := make([]map[string]any, 0, len(discovered))
+		for _, d := range discovered {
+			key := strings.ToLower(d.RegionID + ":" + d.InstanceID)
+			items = append(items, map[string]any{
+				"instance_id":   d.InstanceID,
+				"instance_name": d.InstanceName,
+				"region_id":     d.RegionID,
+				"public_ip":     d.PublicIP,
+				"ipv6_addr":     d.IPv6Addr,
+				"status":        d.Status,
+				"stopped_mode":  d.StoppedMode,
+				"charge_type":   d.ChargeType,
+				"spot_strategy": d.SpotStrategy,
+				"site":          d.Site,
+				"quota_gb":      d.QuotaGB,
+				"already_added": known[key],
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		return nil
+	})
+
+	s.adminMutate("POST /api/v1/servers/batch", func(w http.ResponseWriter, r *http.Request, _ string) error {
+		payload, err := decodeJSONBody(r)
+		if err != nil {
+			return err
+		}
+		akID := strings.TrimSpace(asString(payload["access_key_id"]))
+		akSec := strings.TrimSpace(asString(payload["access_key_secret"]))
+		site := store.NormalizeSite(asString(payload["site"]))
+		stopMode := store.NormalizeStopMode(asString(payload["stop_mode"]))
+		if srcRaw, ok := payload["source_server_id"]; ok && srcRaw != nil && asString(srcRaw) != "" {
+			if srcID, sErr := asIntStrict(srcRaw, "凭据来源实例"); sErr == nil && srcID > 0 {
+				srcSrv, gErr := s.Store.GetServer(int64(srcID), true)
+				if gErr != nil {
+					return gErr
+				}
+				if srcSrv == nil || !srcSrv.SecretConfigured {
+					return store.Validationf("所选凭据来源实例不存在或密钥无效")
+				}
+				akID = srcSrv.AccessKeyID
+				akSec = srcSrv.AccessKeySecret
+				if asString(payload["site"]) == "" {
+					site = srcSrv.Site
+				}
+			}
+		}
+		rawItems, ok := payload["items"].([]any)
+		if !ok || len(rawItems) == 0 {
+			return store.Validationf("请至少勾选一台要导入的实例")
+		}
+		existing, _ := s.Store.ListServers(false)
+		known := make(map[string]bool, len(existing))
+		for _, ex := range existing {
+			known[strings.ToLower(strings.TrimSpace(ex.RegionID)+":"+strings.TrimSpace(ex.InstanceID))] = true
+		}
+
+		var createdIDs []int64
+		for _, raw := range rawItems {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			reg := strings.TrimSpace(asString(m["region_id"]))
+			iid := strings.TrimSpace(asString(m["instance_id"]))
+			if reg == "" || iid == "" {
+				continue
+			}
+			key := strings.ToLower(reg + ":" + iid)
+			if known[key] {
+				continue
+			}
+			lbl := strings.TrimSpace(asString(m["label"]))
+			if lbl == "" {
+				lbl = iid
+			}
+			var qPtr *float64
+			if qRaw, hasQ := m["quota_gb"]; hasQ && qRaw != nil && asString(qRaw) != "" {
+				if qv, qErr := asFloatStrict(qRaw, "配额"); qErr == nil && qv > 0 {
+					qPtr = &qv
+				}
+			}
+			sid, uErr := s.Store.UpsertServer(store.ServerUpsertInput{
+				Label:           lbl,
+				AccessKeyID:     akID,
+				AccessKeySecret: akSec,
+				RegionID:        reg,
+				Site:            &site,
+				InstanceID:      iid,
+				QuotaGB:         qPtr,
+				StopMode:        &stopMode,
+			})
+			if uErr != nil {
+				return uErr
+			}
+			known[key] = true
+			createdIDs = append(createdIDs, sid)
+		}
+		if len(createdIDs) > 0 {
+			s.Store.AddEvent(store.AddEventOpts{
+				Kind:   "system",
+				Title:  messages.Ev("批量导入实例"),
+				Detail: fmt.Sprintf("已扫描导入 %d 台 ECS 实例", len(createdIDs)),
+			})
+			s.WakeScheduler()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ids": createdIDs, "count": len(createdIDs)})
 		return nil
 	})
 
@@ -515,6 +750,53 @@ func (s *Server) registerRoutes() {
 			items = []store.TrafficSample{}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		return nil
+	})
+
+	s.adminGET("GET /api/v1/servers/{server_id}/traffic-history", func(w http.ResponseWriter, r *http.Request, _ string) error {
+		sid, err := strconv.ParseInt(r.PathValue("server_id"), 10, 64)
+		if err != nil {
+			return store.Validationf("服务器 ID 无效")
+		}
+		dto, err := s.Coord.ServerTrafficHistory(sid, r.URL.Query().Get("range"))
+		if err != nil {
+			return err
+		}
+		if dto == nil {
+			return httpError(http.StatusNotFound, "服务器不存在")
+		}
+		writeJSON(w, http.StatusOK, dto)
+		return nil
+	})
+
+	s.adminMutate("POST /api/v1/servers/{server_id}/probe", func(w http.ResponseWriter, r *http.Request, _ string) error {
+		sid, err := strconv.ParseInt(r.PathValue("server_id"), 10, 64)
+		if err != nil {
+			return store.Validationf("服务器 ID 无效")
+		}
+		srv, err := s.Store.GetServer(sid, false)
+		if err != nil {
+			return err
+		}
+		if srv == nil {
+			return httpError(http.StatusNotFound, "服务器不存在")
+		}
+		if store.NormalizeHealthMode(srv.HealthCheckMode) == "" {
+			return store.Validationf("该实例尚未开启健康探针")
+		}
+		res := s.Coord.Probe.Check(*srv)
+		st := "fail"
+		streak := srv.HealthFailStreak + 1
+		if res.OK {
+			st = "ok"
+			streak = 0
+		}
+		_ = s.Store.UpdateServerHealth(sid, st, streak, res.Detail)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     res.OK,
+			"status": st,
+			"detail": res.Detail,
+		})
 		return nil
 	})
 
@@ -985,16 +1267,42 @@ func (s *Server) registerRoutes() {
 			return err
 		}
 		cfg, _ := s.Store.GetSettings()
-		name, err := s.Coord.AddDNSRecord(asString(payload["record"]), cfg)
+		recType := store.NormalizeDNSRecordType(asString(payload["record_type"]))
+		name, err := s.Coord.AddDNSRecordWithType(asString(payload["record"]), recType, cfg)
 		if err != nil {
 			return err
 		}
 		s.Store.AddEvent(store.AddEventOpts{
 			Kind:   "dns",
 			Title:  messages.Ev("DNS 记录已添加", messages.ObjServer(name)),
-			Detail: "已添加 / " + name,
+			Detail: fmt.Sprintf("已添加 / %s（%s）", name, recType),
 		})
-		writeJSON(w, http.StatusOK, map[string]any{"record": name})
+		writeJSON(w, http.StatusOK, map[string]any{"record": name, "record_type": recType})
+		return nil
+	})
+
+	s.adminMutate("POST /api/v1/dns/records/{record}/type", func(w http.ResponseWriter, r *http.Request, _ string) error {
+		rec := r.PathValue("record")
+		row, err := s.Store.GetDNSRecord(rec)
+		if err != nil {
+			return err
+		}
+		if row == nil {
+			return httpError(http.StatusNotFound, "记录不存在")
+		}
+		payload, err := decodeJSONBody(r)
+		if err != nil {
+			return err
+		}
+		rt := store.NormalizeDNSRecordType(asString(payload["record_type"]))
+		if err := s.Store.SetDNSRecordType(rec, rt); err != nil {
+			return err
+		}
+		cfg, _ := s.Store.GetSettings()
+		if cfg["ddns_enabled"] == "1" && row.TargetKind != "" {
+			_ = s.Coord.SyncDNSRecord(rec, cfg, nil, true, false)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"record": rec, "record_type": rt})
 		return nil
 	})
 
@@ -1140,6 +1448,13 @@ func (s *Server) registerRoutes() {
 			"notify_on_limit_stop":    cfg["notify_on_limit_stop"] == "1",
 			"notify_on_error":         cfg["notify_on_error"] == "1",
 			"notify_on_keepalive":     cfg["notify_on_keepalive"] == "1",
+			"notify_on_spike":         cfg["notify_on_spike"] != "0",
+			"notify_on_billing_alert": cfg["notify_on_billing_alert"] != "0",
+			"traffic_spike_gb_ph":     defaultIfEmpty(cfg["traffic_spike_gb_ph"], "0"),
+			"preempt_advance_switch":  cfg["preempt_advance_switch"] != "0",
+			"billing_low_balance_cny": defaultIfEmpty(cfg["billing_low_balance_cny"], "0"),
+			"billing_low_balance_usd": defaultIfEmpty(cfg["billing_low_balance_usd"], "0"),
+			"billing_cost_limit":      defaultIfEmpty(cfg["billing_cost_limit"], "0"),
 			"ddns": map[string]any{
 				"enabled":             cfg["ddns_enabled"] == "1",
 				"provider":            prov,
@@ -1291,8 +1606,34 @@ func (s *Server) registerRoutes() {
 			"notify_on_limit_stop",
 			"notify_on_error",
 			"notify_on_keepalive",
+			"notify_on_spike",
+			"notify_on_billing_alert",
+			"preempt_advance_switch",
 		} {
 			putBool(k, payload[k])
+		}
+
+		for _, numField := range [][2]string{
+			{"traffic_spike_gb_ph", "流速突增预警线"},
+			{"billing_low_balance_cny", "国内站余额预警线"},
+			{"billing_low_balance_usd", "国际站余额预警线"},
+			{"billing_cost_limit", "全局单机月账单上限"},
+		} {
+			if rawVal, exists := payload[numField[0]]; exists && rawVal != nil {
+				sVal := strings.TrimSpace(asString(rawVal))
+				if sVal == "" {
+					updates[numField[0]] = "0"
+				} else {
+					fv, fErr := asFloatStrict(rawVal, numField[1])
+					if fErr != nil {
+						return fErr
+					}
+					if fv < 0 {
+						return store.Validationf("%s不能小于 0", numField[1])
+					}
+					updates[numField[0]] = messages.FormatFloatClean(fv)
+				}
+			}
 		}
 
 		if ddnsMap, ok := payload["ddns"].(map[string]any); ok {
@@ -1426,6 +1767,7 @@ func (s *Server) registerRoutes() {
 					Title:  messages.Ev("配置已更新"),
 					Detail: "已保存 / " + formatSettingLabels(changed),
 				})
+				s.WakeScheduler()
 			}
 		}
 
@@ -1489,7 +1831,72 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	// -- Events ---------------------------------------------------------
+	// -- Encrypted Backup Export & Live Restore -------------------------
+	s.adminMutate("POST /api/v1/backup/export", func(w http.ResponseWriter, r *http.Request, _ string) error {
+		payload, err := decodeJSONBody(r)
+		if err != nil {
+			return err
+		}
+		curPw := asString(payload["current_password"])
+		passphrase := asString(payload["passphrase"])
+		storedHash := s.Store.GetSetting("admin_password", "")
+		if curPw == "" || !security.VerifyPassword(curPw, storedHash) {
+			return httpError(http.StatusUnauthorized, "当前管理员登录密码不正确")
+		}
+		envelope, err := s.Store.ExportEncryptedBackup(passphrase)
+		if err != nil {
+			return err
+		}
+		fname := fmt.Sprintf("cdt-backup-%s.cdtbackup", s.Clk.Now().Format("20060102-150405"))
+		s.Store.AddEvent(store.AddEventOpts{
+			Kind:   "system",
+			Title:  messages.Ev("加密备份已导出"),
+			Detail: "已导出 / " + fname,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"filename": fname,
+			"data_b64": base64.StdEncoding.EncodeToString(envelope),
+		})
+		return nil
+	})
+
+	s.adminMutate("POST /api/v1/backup/import", func(w http.ResponseWriter, r *http.Request, _ string) error {
+		payload, err := decodeJSONBodyLimit(r, 32<<20)
+		if err != nil {
+			return err
+		}
+		dataB64 := strings.TrimSpace(asString(payload["data_b64"]))
+		passphrase := asString(payload["passphrase"])
+		if dataB64 == "" {
+			return store.Validationf("请选择备份文件")
+		}
+		envelope, err := base64.StdEncoding.DecodeString(dataB64)
+		if err != nil {
+			return store.Validationf("备份文件编码格式无效")
+		}
+		restoredAdmin, err := s.Store.ImportEncryptedBackup(envelope, passphrase, s.Cfg.ReconcileInterval)
+		if err != nil {
+			return err
+		}
+		if freshCfg, gErr := s.Store.GetSettings(); gErr == nil {
+			s.Coord.SyncDNSRegistry(freshCfg)
+		}
+		s.Store.AddEvent(store.AddEventOpts{
+			Kind:   "system",
+			Title:  messages.Ev("加密备份已恢复"),
+			Detail: "已恢复全量数据与主密钥 / 管理员 " + restoredAdmin,
+		})
+		if err := s.attachSessionCookies(w, r, restoredAdmin, nil); err != nil {
+			return err
+		}
+		s.WakeScheduler()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": restoredAdmin})
+		return nil
+	})
+
+	// -- Events & SSE Stream --------------------------------------------
+	s.mux.HandleFunc("GET /api/v1/events/stream", s.handleSSE)
+
 	s.adminGET("GET /api/v1/events", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		limit := 100
 		if raw := r.URL.Query().Get("limit"); raw != "" {
@@ -1529,6 +1936,13 @@ func (s *Server) registerRoutes() {
 		}
 		defaultSPA.ServeHTTP(w, r)
 	})
+}
+
+func defaultIfEmpty(val, fallback string) string {
+	if strings.TrimSpace(val) == "" {
+		return fallback
+	}
+	return val
 }
 
 func (s *Server) serverLabelsMap() map[int64]string {

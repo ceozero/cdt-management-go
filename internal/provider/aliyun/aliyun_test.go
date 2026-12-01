@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -146,5 +148,87 @@ func TestStopInstanceFallbackAndBSSSiteSwitch(t *testing.T) {
 	}
 	if bal.Site != "international" || bal.Amount != 1234.50 || bal.Currency != "USD" {
 		t.Fatalf("GetAccountBalance = %+v, want international 1234.50 USD", bal)
+	}
+}
+
+func TestDiscoverSpotInterruptionAndBalanceSingleflight(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC))
+
+	// 1. Dry-run DiscoverInstances returns 3 realistic instances
+	dryCli := NewClient(5, true, 0, clk)
+	discDry, err := dryCli.DiscoverInstances("LTAI_DRY", "SK_DRY", "china", nil)
+	if err != nil || len(discDry) != 3 {
+		t.Fatalf("dry-run DiscoverInstances = (%d, %v), want 3", len(discDry), err)
+	}
+
+	// 2. Live RPC mock: DiscoverInstances + GetSpotInterruption + GetAccountBalance concurrent singleflight
+	cli := NewClient(5, false, 0, clk)
+	var balCalls atomic.Int32
+	cli.HTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		q := r.URL.Query()
+		switch q.Get("Action") {
+		case "DescribeInstances":
+			if q.Get("RegionId") == "cn-hongkong" {
+				return jsonResp(200, `{
+					"Instances":{"Instance":[{
+						"InstanceId":"i-hkspot01",
+						"InstanceName":"HK-Spot-01",
+						"Status":"Running",
+						"InstanceChargeType":"PostPaid",
+						"SpotStrategy":"SpotAsPriceGo",
+						"PublicIpAddress":{"IpAddress":["47.243.88.99"]},
+						"NetworkInterfaces":{"NetworkInterface":[{"Ipv6Sets":{"Ipv6Set":[{"Ipv6Address":"240b:4000:93:10::88"}]}}]}
+					}]}
+				}`), nil
+			}
+			return jsonResp(200, `{"Instances":{"Instance":[]}}`), nil
+		case "DescribeInstanceHistoryEvents":
+			return jsonResp(200, `{
+				"InstanceSystemEventSet":{"InstanceSystemEventType":[{
+					"EventType":{"Name":"InstancePreempted"},
+					"NotBefore":"2026-04-17T12:05:00Z"
+				}]}
+			}`), nil
+		case "QueryAccountBalance":
+			balCalls.Add(1)
+			time.Sleep(35 * time.Millisecond)
+			return jsonResp(200, `{"Data":{"AvailableAmount":"512.00","Currency":"CNY"}}`), nil
+		default:
+			return jsonResp(404, `{}`), nil
+		}
+	})}
+
+	disc, err := cli.DiscoverInstances("LTAI_LIVE", "SK_LIVE", "china", []string{"cn-hongkong", "ap-southeast-1"})
+	if err != nil || len(disc) != 1 || disc[0].InstanceID != "i-hkspot01" || disc[0].IPv6Addr != "240b:4000:93:10::88" {
+		t.Fatalf("DiscoverInstances = (%+v, %v)", disc, err)
+	}
+
+	srv := store.Server{
+		InstanceID:      "i-hkspot01",
+		RegionID:        "cn-hongkong",
+		Site:            "china",
+		AccessKeyID:     "LTAI_SAME_AK",
+		AccessKeySecret: "SK_SAME_AK",
+	}
+	reclaimAt, err := cli.GetSpotInterruption(srv)
+	if err != nil || reclaimAt <= 0 {
+		t.Fatalf("GetSpotInterruption = (%d, %v), want > 0", reclaimAt, err)
+	}
+
+	// 8 concurrent force=true balance requests for same AK+Site MUST coalesce into 1 upstream RPC call!
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			snap, bErr := cli.GetAccountBalance(srv, true)
+			if bErr != nil || snap.Amount != 512.0 {
+				t.Errorf("concurrent GetAccountBalance: (%+v, %v)", snap, bErr)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := balCalls.Load(); got != 1 {
+		t.Fatalf("expected singleflight to coalesce 8 concurrent QueryAccountBalance calls into 1, got %d", got)
 	}
 }

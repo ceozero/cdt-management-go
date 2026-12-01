@@ -10,7 +10,6 @@
 docs
 scripts
 web/node_modules
-web-glass/node_modules
 internal/webui/static
 README.md
 AGENTS.md

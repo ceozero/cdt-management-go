@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ArrowRight, Clock3, Globe2, LoaderCircle, Pencil, Plus, Repeat, Trash2, Zap } from 'lucide-react'
 import type { ShiftGroup } from '../types'
+import { IS_GLASS } from '../skin'
 import { currentTs } from '../time'
 import { Badge, Empty, Meter, groupStatePulse, groupStateTone, statusLabel, statusTone } from './ui'
 
@@ -103,7 +104,11 @@ export default function ShiftView({
             return (
               <div className="card card-pad" key={group.id}>
                 <div className="group-head">
-                  <Repeat size={16} style={{ color: 'var(--green)' }} />
+                  {IS_GLASS ? (
+                    <Repeat size={16} className="group-icon shift" />
+                  ) : (
+                    <Repeat size={16} style={{ color: 'var(--green)' }} />
+                  )}
                   <h3>{group.name}</h3>
                   <Badge tone={groupStateTone(group.state)} pulse={groupStatePulse(group.state)}>
                     {group.state_label}
@@ -116,7 +121,7 @@ export default function ShiftView({
                   {!group.failover_enabled && <Badge tone="gray">故障转移关闭</Badge>}
                   <div className="group-actions">
                     <button
-                      className="btn sm switch-btn"
+                      className={IS_GLASS ? 'btn primary sm switch-btn shift-switch' : 'btn sm switch-btn'}
                       title="立即换到下一台：拉起下一台、停掉当前当班、同步 DDNS"
                       disabled={busyId === group.id}
                       onClick={() => onSwitch(group)}
@@ -188,7 +193,7 @@ export default function ShiftView({
                   )}
                   {countdownOf('meta')}
                   <span style={{ marginLeft: 'auto' }}>
-                    当班 <b style={{ color: 'var(--green)' }}>{duty?.server?.label ?? '—'}</b>
+                    当班 <b style={IS_GLASS ? undefined : { color: 'var(--green)' }}>{duty?.server?.label ?? '—'}</b>
                   </span>
                 </div>
 
@@ -212,7 +217,7 @@ export default function ShiftView({
                     return (
                       <div
                         key={member.id}
-                        className={`slot slot-body${member.is_duty ? ' is-duty' : ''}`}
+                        className={`slot slot-body${member.is_duty ? (IS_GLASS ? ' is-duty is-shift' : ' is-duty') : ''}`}
                       >
                         <div className="slot-main">
                           <div className="slot-top">

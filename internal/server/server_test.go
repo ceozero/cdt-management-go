@@ -1,7 +1,10 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
+	"compress/gzip"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -400,5 +403,226 @@ func TestEndToEndSmokeAndDualSkinBootInjection(t *testing.T) {
 	}
 	if !foundClosed {
 		t.Fatalf("event %d not found after server delete", evID)
+	}
+}
+
+func TestDiscoverBatchTrafficHistoryDualDNSBackupSSEAndMiddleware(t *testing.T) {
+	ts, st, _ := newTestHTTPServer(t)
+	jar, _ := cookiejar.New(nil)
+	cli := &http.Client{Jar: jar}
+
+	// Setup admin
+	resp, _ := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/setup", "", map[string]any{
+		"username": "admin",
+		"password": "StrongPassword123!",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("setup failed: %d", resp.StatusCode)
+	}
+	csrf := csrfCookieOf(cli, ts.URL)
+
+	// 1. Immutable cache & Security headers on hashed asset
+	assetResp, err := cli.Get(ts.URL + "/assets/app.js")
+	if err != nil {
+		t.Fatalf("GET /assets/app.js: %v", err)
+	}
+	_ = assetResp.Body.Close()
+	if cc := assetResp.Header.Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Fatalf("expected immutable Cache-Control on /assets/app.js, got %q", cc)
+	}
+	if assetResp.Header.Get("X-Content-Type-Options") != "nosniff" || assetResp.Header.Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("missing security headers: %+v", assetResp.Header)
+	}
+
+	// 2. Discover & Batch import
+	resp, discOut := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/servers/discover", csrf, map[string]any{
+		"access_key_id":     "LTAI5tBatch01",
+		"access_key_secret": "SecretBatch01",
+		"site":              "china",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("discover failed: %d %+v", resp.StatusCode, discOut)
+	}
+	discItems, _ := discOut["items"].([]any)
+	if len(discItems) != 3 {
+		t.Fatalf("expected 3 discovered mock instances, got %d", len(discItems))
+	}
+
+	resp, batchOut := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/servers/batch", csrf, map[string]any{
+		"access_key_id":     "LTAI5tBatch01",
+		"access_key_secret": "SecretBatch01",
+		"site":              "china",
+		"stop_mode":         "StopCharging",
+		"items": []map[string]any{
+			{"label": "Disc-HK-1", "region_id": "cn-hongkong", "instance_id": "i-mockdisc101", "quota_gb": 200},
+			{"label": "Disc-SG-1", "region_id": "ap-southeast-1", "instance_id": "i-mockdisc102", "quota_gb": 200},
+		},
+	})
+	if resp.StatusCode != http.StatusOK || int(batchOut["count"].(float64)) != 2 {
+		t.Fatalf("batch import failed: %d %+v", resp.StatusCode, batchOut)
+	}
+	idsArr, _ := batchOut["ids"].([]any)
+	firstID := int64(idsArr[0].(float64))
+
+	// Reuse credential via source_server_id + configure TCP health probe
+	resp, reuseOut := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/servers", csrf, map[string]any{
+		"label":               "Reuse-Cred-Node",
+		"source_server_id":    firstID,
+		"region_id":           "ap-northeast-1",
+		"instance_id":         "i-reusenode99",
+		"health_check_mode":   "tcp",
+		"health_check_target": "443",
+		"max_monthly_cost":    40,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("create server with source_server_id failed: %d %+v", resp.StatusCode, reuseOut)
+	}
+	reuseID := int64(reuseOut["id"].(float64))
+
+	// 3. Refresh + TrafficHistory + Health Probe
+	_, _ = doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/servers/"+strconv.FormatInt(reuseID, 10)+"/refresh", csrf, nil)
+	resp, histOut := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/servers/"+strconv.FormatInt(reuseID, 10)+"/traffic-history?range=24h", "", nil)
+	if resp.StatusCode != http.StatusOK || histOut["range"] != "24h" {
+		t.Fatalf("traffic-history failed: %d %+v", resp.StatusCode, histOut)
+	}
+	resp, probeOut := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/servers/"+strconv.FormatInt(reuseID, 10)+"/probe", csrf, nil)
+	if resp.StatusCode != http.StatusOK || probeOut["ok"] != true {
+		t.Fatalf("probe failed: %d %+v", resp.StatusCode, probeOut)
+	}
+
+	// 4. Dual-stack DNS record add & type switch
+	resp, dnsAdd := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/dns/records", csrf, map[string]any{
+		"record":      "dual.example.com",
+		"record_type": "DUAL",
+	})
+	if resp.StatusCode != http.StatusOK || dnsAdd["record_type"] != "DUAL" {
+		t.Fatalf("add DUAL dns record failed: %d %+v", resp.StatusCode, dnsAdd)
+	}
+	resp, dnsType := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/dns/records/dual.example.com/type", csrf, map[string]any{
+		"record_type": "AAAA",
+	})
+	if resp.StatusCode != http.StatusOK || dnsType["record_type"] != "AAAA" {
+		t.Fatalf("switch dns record type failed: %d %+v", resp.StatusCode, dnsType)
+	}
+
+	// 5. Gzip compression check on /api/v1/overview
+	gzReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/overview", nil)
+	gzReq.Header.Set("Accept-Encoding", "gzip")
+	gzResp, err := cli.Do(gzReq)
+	if err != nil {
+		t.Fatalf("gzip GET overview: %v", err)
+	}
+	if gzResp.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected Content-Encoding: gzip on overview, got %q", gzResp.Header.Get("Content-Encoding"))
+	}
+	gr, err := gzip.NewReader(gzResp.Body)
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	var decodedOverview map[string]any
+	if err := json.NewDecoder(gr).Decode(&decodedOverview); err != nil {
+		t.Fatalf("decode gzipped overview: %v", err)
+	}
+	_ = gr.Close()
+	_ = gzResp.Body.Close()
+
+	// 6. SSE /api/v1/events/stream real-time push (must NOT be gzipped!)
+	sseCtx, cancelSSE := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/v1/events/stream", nil)
+	sseReq.Header.Set("Accept-Encoding", "gzip")
+	sseResp, err := cli.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /events/stream: %v", err)
+	}
+	if sseResp.Header.Get("Content-Encoding") != "" {
+		t.Fatalf("SSE stream MUST NOT be gzipped, got Content-Encoding=%q", sseResp.Header.Get("Content-Encoding"))
+	}
+	lineCh := make(chan string, 16)
+	go func() {
+		sc := bufio.NewScanner(sseResp.Body)
+		for sc.Scan() {
+			lineCh <- sc.Text()
+		}
+		close(lineCh)
+	}()
+	// Trigger a store mutation so SSE emits `event: change`
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		st.AddEvent(store.AddEventOpts{Kind: "system", Title: "SSE-Ping"})
+	}()
+	gotChangeEvent := false
+	deadline := time.After(2 * time.Second)
+sseLoop:
+	for {
+		select {
+		case ln, ok := <-lineCh:
+			if !ok {
+				break sseLoop
+			}
+			if ln == "event: change" {
+				gotChangeEvent = true
+				break sseLoop
+			}
+		case <-deadline:
+			break sseLoop
+		}
+	}
+	cancelSSE()
+	_ = sseResp.Body.Close()
+	if !gotChangeEvent {
+		t.Fatal("did not receive real-time 'event: change' over SSE stream")
+	}
+
+	// 7. Encrypted Backup Export + Wrong Password Reject + Live Atomic Restore
+	badExp, _ := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/backup/export", csrf, map[string]any{
+		"current_password": "WrongAdminPassword!",
+		"passphrase":       "ExportSecret888!",
+	})
+	if badExp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("export with wrong admin password = %d, want 401", badExp.StatusCode)
+	}
+
+	expResp, expOut := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/backup/export", csrf, map[string]any{
+		"current_password": "StrongPassword123!",
+		"passphrase":       "ExportSecret888!",
+	})
+	if expResp.StatusCode != http.StatusOK || asString(expOut["data_b64"]) == "" {
+		t.Fatalf("backup export failed: %d %+v", expResp.StatusCode, expOut)
+	}
+
+	// Delete reuseID server, then restore from backup and verify all 3 servers are back!
+	_, _ = doJSON(t, cli, http.MethodDelete, ts.URL+"/api/v1/servers/"+strconv.FormatInt(reuseID, 10), csrf, nil)
+	impResp, impOut := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/backup/import", csrf, map[string]any{
+		"data_b64":   expOut["data_b64"],
+		"passphrase": "ExportSecret888!",
+	})
+	if impResp.StatusCode != http.StatusOK || impOut["ok"] != true {
+		t.Fatalf("backup import failed: %d %+v", impResp.StatusCode, impOut)
+	}
+	newCSRF := csrfCookieOf(cli, ts.URL)
+	if newCSRF == "" {
+		t.Fatal("expected refreshed session/CSRF cookies after backup import")
+	}
+	_, ovAfter := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/overview", "", nil)
+	if gotSrvs, _ := ovAfter["servers"].([]any); len(gotSrvs) != 3 {
+		t.Fatalf("expected 3 servers restored after live backup import, got %d", len(gotSrvs))
+	}
+
+	// 8. TrustedProxies anti-spoofing: X-Forwarded-For from untrusted peer MUST NOT bypass login rate limit!
+	spoofCli := &http.Client{}
+	for i := 1; i <= 9; i++ {
+		b, _ := json.Marshal(map[string]any{"username": "admin", "password": "bad-password-000"})
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/login", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Forwarded-For", "203.0.113."+strconv.Itoa(i)) // different spoofed IP every attempt!
+		r, dErr := spoofCli.Do(req)
+		if dErr != nil {
+			t.Fatalf("spoof login %d: %v", i, dErr)
+		}
+		_ = r.Body.Close()
+		if i == 9 && r.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("untrusted X-Forwarded-For bypassed rate limiter! status=%d, want 429", r.StatusCode)
+		}
 	}
 }

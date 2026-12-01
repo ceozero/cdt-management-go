@@ -43,6 +43,8 @@ type Props = {
   onSaved: (message: string) => void
 }
 
+import { IS_GLASS } from '../skin'
+
 export default function BalanceDialog({ group, servers, onClose, onSaved }: Props) {
   const editing = Boolean(group && group.id)
   const [name, setName] = useState(group?.name ?? '均衡组')
@@ -169,7 +171,7 @@ export default function BalanceDialog({ group, servers, onClose, onSaved }: Prop
   return (
     <Modal
       title={editing ? '编辑均衡组' : '新建均衡组'}
-      icon={<Scale size={16} style={{ color: 'var(--blue)' }} />}
+      icon={<Scale size={16} style={{ color: IS_GLASS ? 'var(--blue-line)' : 'var(--blue)' }} />}
       onClose={onClose}
       wide
       footer={

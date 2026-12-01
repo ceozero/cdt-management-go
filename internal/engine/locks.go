@@ -9,6 +9,7 @@ import (
 	"github.com/ceozero/cdt-management-go/internal/provider/aliyun"
 	"github.com/ceozero/cdt-management-go/internal/provider/cloudflare"
 	"github.com/ceozero/cdt-management-go/internal/provider/notify"
+	"github.com/ceozero/cdt-management-go/internal/provider/probe"
 	"github.com/ceozero/cdt-management-go/internal/store"
 )
 
@@ -73,6 +74,7 @@ type Coordinator struct {
 	Aliyun aliyun.Client
 	DDNS   cloudflare.Client
 	Notify notify.Sender
+	Probe  probe.Prober
 	Clk    clock.Clock
 
 	reconcileMu *timedMutex
@@ -112,6 +114,7 @@ func NewCoordinator(
 		Aliyun:         ali,
 		DDNS:           ddns,
 		Notify:         ntf,
+		Probe:          probe.NewProber(4, cfg.DryRun),
 		Clk:            clk,
 		reconcileMu:    newTimedMutex(),
 		groupLocks:     make(map[int64]*timedMutex),

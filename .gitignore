@@ -18,9 +18,7 @@ coverage.txt
 
 # Frontend dependencies & build outputs
 web/node_modules/
-web-glass/node_modules/
 web/dist/
-web-glass/dist/
 internal/webui/static/*
 !internal/webui/static/.gitkeep
 

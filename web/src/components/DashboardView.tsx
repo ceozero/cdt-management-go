@@ -21,6 +21,7 @@ import {
 } from 'lucide-react'
 import { useState } from 'react'
 import type { EventItem, Overview } from '../types'
+import { IS_GLASS } from '../skin'
 import { clockText, timeAgo } from '../time'
 import { regionLabel } from '../regions'
 import { ownerBase, ownerIcon, ownerLabel } from '../owners'
@@ -74,6 +75,9 @@ export default function DashboardView({
   // 后端一次给最近 20 条，先露 8 条，剩下的点「显示更多事件」再展开
   const [eventCount, setEventCount] = useState(RECENT_EVENT_PAGE)
   const running = overview.servers.filter((server) => server.instance_status === 'Running').length
+  const runningPct = overview.servers.length ? (running / overview.servers.length) * 100 : 0
+  const runningTone: 'health-good' | 'health-warn' | 'health-bad' =
+    runningPct >= 80 ? 'health-good' : runningPct >= 50 ? 'health-warn' : 'health-bad'
   const balanceGroups = overview.balances ?? []
   const activeBalances = balanceGroups.filter((group) => group.enabled)
   const activeShifts = overview.groups.filter((group) => group.enabled).length
@@ -122,16 +126,13 @@ export default function DashboardView({
           onClick={() => onNavigate('servers')}
         >
           <div className="stat-main">
-            <span className="label">
+            <span className={IS_GLASS ? 'label blue' : 'label'}>
               <ServerIcon size={11} /> 实例
             </span>
             <span className="value">{overview.servers.length}</span>
             <span className="sub">{running} 台运行中</span>
           </div>
-          <Ring
-            percent={overview.servers.length ? (running / overview.servers.length) * 100 : 0}
-            tone="accent"
-          />
+          <Ring percent={runningPct} tone={IS_GLASS ? runningTone : 'accent'} />
         </button>
         <button
           type="button"
@@ -166,7 +167,7 @@ export default function DashboardView({
           onClick={() => onNavigate('shift')}
         >
           <div className="stat-main">
-            <span className="label">
+            <span className={IS_GLASS ? 'label green' : 'label'}>
               <Repeat size={11} /> 联合换班
             </span>
             <span className="value">{overview.groups.length}</span>
@@ -176,7 +177,7 @@ export default function DashboardView({
             percent={
               overview.groups.length ? (activeShifts / overview.groups.length) * 100 : 0
             }
-            tone="accent"
+            tone={IS_GLASS ? 'health-good' : 'accent'}
           />
         </button>
         {/* 第 4 张：流量均衡。和前三张一样是「一个模块一张卡」的入口，
