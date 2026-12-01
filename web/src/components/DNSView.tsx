@@ -488,7 +488,8 @@ export default function DNSView({
                     style={{
                       width: 'auto',
                       height: 24,
-                      padding: '0 22px 0 8px',
+                      padding: '0 24px 0 8px',
+                      backgroundPosition: 'right 7px center',
                       fontSize: 11,
                       fontWeight: 600,
                       flex: 'none',
