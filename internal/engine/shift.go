@@ -351,6 +351,12 @@ func (c *Coordinator) ReconcileShiftGroup(
 	withTraffic := !fast
 	gid := g.ID
 	name := g.Name
+	blocked := c.Store.ListEIPPendingServerIDs(true)
+	for _, m := range g.Members {
+		if blocked[m.ServerID] {
+			return map[string]any{"group_id": gid, "skipped": "正在更换 IP"}
+		}
+	}
 	tzName := cfg["timezone"]
 	if tzName == "" {
 		tzName = "Asia/Shanghai"
@@ -1565,6 +1571,21 @@ func (c *Coordinator) BootstrapShiftGroup(groupID int64) (map[string]any, error)
 		return map[string]any{"group_id": groupID, "skipped": "disabled"}, nil
 	}
 
+	var memberIDs []int64
+	for _, m := range g.Members {
+		memberIDs = append(memberIDs, m.ServerID)
+	}
+	if c.EIPGroupPending(memberIDs, nil) {
+		c.Store.AddEvent(store.AddEventOpts{
+			Kind:    "group_new",
+			Title:   messages.Ev("新建换班组", messages.ObjGroup(name)),
+			Detail:  "组内成员正在更换 IP，已暂缓初始对账，稍后自动巡检将接管",
+			Level:   "warning",
+			GroupID: groupID,
+		})
+		return map[string]any{"group_id": groupID, "skipped": "eip_pending"}, nil
+	}
+
 	dutyMember, shiftStart, ok := c.ActualDuty(*g, nowTS)
 	if !ok || dutyMember == nil {
 		c.Store.AddEvent(store.AddEventOpts{
@@ -2118,10 +2139,13 @@ func (c *Coordinator) DailyReport() bool {
 	if len(rawServers) == 0 {
 		return false
 	}
+	blocked := c.Store.ListEIPPendingServerIDs(true)
 	servers := make([]store.Server, 0, len(rawServers))
 	for i := range rawServers {
 		s := rawServers[i]
-		_ = c.RefreshServerObj(&s, true)
+		if !blocked[s.ID] {
+			_ = c.RefreshServerObj(&s, true)
+		}
 		if fresh, _ := c.Store.GetServer(s.ID, false); fresh != nil {
 			servers = append(servers, *fresh)
 		} else {
@@ -2135,7 +2159,7 @@ func (c *Coordinator) DailyReport() bool {
 	eid := c.Store.AddEvent(store.AddEventOpts{
 		Kind:   "daily_report",
 		Title:  messages.Ev("每日报告已推送"),
-		Detail: fmt.Sprintf("已推送 / %d 台服务器", len(servers)),
+		Detail: fmt.Sprintf("已推送 / %d 台实例", len(servers)),
 	})
 	c.Notify.NoteNotify(c.Store, eid, res)
 	return true

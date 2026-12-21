@@ -9,6 +9,7 @@ import {
   TriangleAlert,
 } from 'lucide-react'
 import { api, post, SLOW_TIMEOUT_MS } from '../api'
+import { useMask } from '../privacy'
 import type { BalanceGroup, Server } from '../types'
 import { Modal, Switch } from './ui'
 import ServerPicker from './ServerPicker'
@@ -46,6 +47,7 @@ type Props = {
 import { IS_GLASS } from '../skin'
 
 export default function BalanceDialog({ group, servers, onClose, onSaved }: Props) {
+  const mask = useMask()
   const editing = Boolean(group && group.id)
   const [name, setName] = useState(group?.name ?? '均衡组')
   const [enabled, setEnabled] = useState(group?.enabled ?? true)
@@ -334,7 +336,7 @@ export default function BalanceDialog({ group, servers, onClose, onSaved }: Prop
           <option value="">不绑定 —— 切换时不改任何域名</option>
           {options.map((item) => (
             <option key={item} value={item}>
-              {item}
+              {mask.domain(item)}
             </option>
           ))}
         </select>

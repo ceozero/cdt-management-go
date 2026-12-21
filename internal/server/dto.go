@@ -20,6 +20,7 @@ var settingLabels = map[string]string{
 	"traffic_threshold_pct":   "流量阈值",
 	"reconcile_interval":      "同步间隔",
 	"reconcile_offset":        "巡检起始秒",
+	"public_url":              "对外访问地址",
 	"daily_report_enabled":    "每日汇总",
 	"daily_report_time":       "汇总时间",
 	"notify_on_shift":         "联合换班通知",
@@ -29,9 +30,10 @@ var settingLabels = map[string]string{
 	"notify_on_recovery":      "抢占恢复通知",
 	"notify_on_breaker":       "全局熔断通知（全部成员）",
 	"notify_on_limit_stop":    "超限停机通知（单台）",
-	"notify_on_error":         "异常通知",
-	"notify_on_keepalive":     "保活通知",
-	"notify_on_spike":         "流量突增通知",
+	"notify_on_error":              "异常通知",
+	"notify_on_keepalive":          "保活通知",
+	"notify_on_login":              "异常登录通知",
+	"notify_on_spike":              "流量突增通知",
 	"notify_on_billing_alert": "账单与余额预警通知",
 	"traffic_spike_gb_ph":     "流速突增预警线",
 	"preempt_advance_switch":  "抢占预告提前换班",
@@ -65,15 +67,30 @@ var settingLabels = map[string]string{
 	"notify_wh_enabled":       "Webhook 开关",
 	"notify_wh_url":           "Webhook 地址",
 	"notify_wh_method":        "Webhook 方法",
-	"notify_wh_body":          "Webhook 请求体",
-	"notify_wh_headers":       "Webhook 请求头",
-	"admin_username":          "用户名",
-	"admin_password":          "登录密码",
+	"notify_wh_body":             "Webhook 请求体",
+	"notify_wh_headers":          "Webhook 请求头",
+	"notify_bark_enabled":        "Bark 开关",
+	"notify_bark_url":            "Bark 地址",
+	"notify_bark_device_key":     "Bark 设备密钥",
+	"notify_bark_group":          "Bark 分组",
+	"notify_bark_sound":          "Bark 铃声",
+	"notify_bark_basic_username": "Bark 认证账号",
+	"notify_bark_basic_password": "Bark 认证密码",
+	"admin_username":             "用户名",
+	"admin_password":             "登录密码",
 }
 
+// Internal state & personal appearance toggles do not spam "配置已更新" events.
 var settingLabelsSkip = map[string]bool{
-	"session_epoch": true,
-	"initialized":   true,
+	"session_epoch":       true,
+	"initialized":         true,
+	"privacy_mask":        true,
+	"theme":               true,
+	"skin":                true,
+	"totp_enabled":        true,
+	"totp_secret":         true,
+	"totp_recovery_codes": true,
+	"last_login_ip":       true,
 }
 
 func formatSettingLabels(keys []string) string {
@@ -103,6 +120,7 @@ func (s *Server) serializeServerSummary(
 	managed map[int64]*engine.ManagedInfo,
 	dnsMap map[int64][]string,
 	cfg map[string]string,
+	eipStates map[string]store.EIPSummary,
 ) map[string]any {
 	quota := store.FiniteGB(srv.QuotaGB, 0)
 	denom := quota
@@ -130,11 +148,19 @@ func (s *Server) serializeServerSummary(
 	if dnsMap != nil {
 		recs = dnsMap[srv.ID]
 	}
+	var eipVal any
+	if eipStates != nil {
+		key := strings.TrimSpace(srv.RegionID) + ":" + strings.TrimSpace(srv.InstanceID)
+		if st, ok := eipStates[key]; ok {
+			eipVal = st
+		}
+	}
 	return map[string]any{
-		"id":                 srv.ID,
-		"label":              srv.Label,
-		"access_key_masked":  srv.AccessKeyMasked,
-		"region_id":          srv.RegionID,
+		"id":                   srv.ID,
+		"label":                srv.Label,
+		"access_key_masked":    srv.AccessKeyMasked,
+		"access_key_id_masked": srv.AccessKeyIDMasked,
+		"region_id":            srv.RegionID,
 		"site":               store.NormalizeSite(srv.Site),
 		"instance_id":        srv.InstanceID,
 		"quota_gb":           quota,
@@ -161,6 +187,7 @@ func (s *Server) serializeServerSummary(
 		"health_detail":       srv.HealthDetail,
 		"spot_reclaim_at":     srv.SpotReclaimAt,
 		"dns_record":          strings.Join(recs, "、"),
+		"eip":                 eipVal,
 	}
 }
 
@@ -207,6 +234,7 @@ func (s *Server) serializeShiftGroup(
 	managed map[int64]*engine.ManagedInfo,
 	books *engine.RecordBooks,
 	serversByID map[int64]store.Server,
+	eipStates map[string]store.EIPSummary,
 ) map[string]any {
 	g.Timezone = cfg["timezone"]
 	active := engine.ActiveMembers(g)
@@ -232,7 +260,7 @@ func (s *Server) serializeShiftGroup(
 	for _, m := range g.Members {
 		var srvObj any
 		if srv, exists := serversByID[m.ServerID]; exists {
-			srvObj = s.serializeServerSummary(srv, managed, srvDNSMap, cfg)
+			srvObj = s.serializeServerSummary(srv, managed, srvDNSMap, cfg, eipStates)
 		}
 		memberPayload = append(memberPayload, map[string]any{
 			"id":          m.ID,
@@ -327,6 +355,7 @@ func configFromDraft(saved map[string]string, payload map[string]any) map[string
 	}
 
 	putStr("timezone", payload["timezone"])
+	putStr("public_url", payload["public_url"])
 	putStr("traffic_threshold_pct", payload["traffic_threshold_pct"])
 	putStr("reconcile_interval", payload["reconcile_interval"])
 	putBool("billing_enabled", payload["billing_enabled"])
@@ -342,6 +371,7 @@ func configFromDraft(saved map[string]string, payload map[string]any) map[string
 		"notify_on_limit_stop",
 		"notify_on_error",
 		"notify_on_keepalive",
+		"notify_on_login",
 	} {
 		putBool(k, payload[k])
 	}
@@ -399,6 +429,20 @@ func configFromDraft(saved map[string]string, payload map[string]any) map[string
 		putStr("notify_wh_body", whMap["body"])
 		if hdr := strings.TrimSpace(asString(whMap["headers"])); hdr != "" {
 			cfg["notify_wh_headers"] = hdr
+		}
+	}
+
+	if barkMap, ok := payload["bark"].(map[string]any); ok {
+		putBool("notify_bark_enabled", barkMap["enabled"])
+		putStr("notify_bark_url", barkMap["url"])
+		putStr("notify_bark_group", barkMap["group"])
+		putStr("notify_bark_sound", barkMap["sound"])
+		putStr("notify_bark_basic_username", barkMap["basic_username"])
+		if dk := strings.TrimSpace(asString(barkMap["device_key"])); dk != "" {
+			cfg["notify_bark_device_key"] = dk
+		}
+		if bp := asString(barkMap["basic_password"]); bp != "" {
+			cfg["notify_bark_basic_password"] = bp
 		}
 	}
 

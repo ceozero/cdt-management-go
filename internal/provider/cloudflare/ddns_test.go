@@ -118,3 +118,63 @@ func TestIPv6ValidationAndAAAASyncAutoCreate(t *testing.T) {
 		t.Fatalf("expected AAAA record auto-created via POST, got %+v (postCalls=%d)", res, postCalls)
 	}
 }
+
+func TestSnapshotIPUniqueAndMoveIPCAS(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC))
+	cli := NewClient(5, false, clk)
+
+	multiRecords := true
+	liveIP := "47.243.1.1"
+	patchCalls := 0
+	cli.HTTP = &http.Client{Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet && r.URL.Path == "/client/v4/zones" {
+			return cfResp(200, `{"success":true,"result":[{"id":"zone_cas"}]}`), nil
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/client/v4/zones/zone_cas/dns_records" {
+			if multiRecords {
+				return cfResp(200, `{"success":true,"result":[{"id":"r1","content":"1.1.1.1"},{"id":"r2","content":"2.2.2.2"}],"result_info":{"total_count":2}}`), nil
+			}
+			return cfResp(200, `{"success":true,"result":[{"id":"rec_cas","content":"`+liveIP+`"}],"result_info":{"total_count":1}}`), nil
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/client/v4/zones/zone_cas/dns_records/rec_cas" {
+			return cfResp(200, `{"success":true,"result":{"id":"rec_cas","name":"eip.example.com","type":"A","content":"`+liveIP+`"}}`), nil
+		}
+		if r.Method == http.MethodPatch && r.URL.Path == "/client/v4/zones/zone_cas/dns_records/rec_cas" {
+			patchCalls++
+			liveIP = "47.246.8.8"
+			return cfResp(200, `{"success":true,"result":{"id":"rec_cas","name":"eip.example.com","type":"A","content":"47.246.8.8"}}`), nil
+		}
+		return cfResp(404, `{}`), nil
+	})}
+
+	cfg := map[string]string{
+		"ddns_enabled":  "1",
+		"ddns_cf_token": "cf_tok_secret",
+	}
+
+	// 1. Multiple A records must be rejected by SnapshotIP
+	if _, err := cli.SnapshotIP(cfg, "eip.example.com", ""); err == nil {
+		t.Fatal("expected SnapshotIP to reject multiple A records")
+	}
+
+	// 2. Unique A record succeeds
+	multiRecords = false
+	snap, err := cli.SnapshotIP(cfg, "eip.example.com", "")
+	if err != nil || snap.RecordID != "rec_cas" || snap.ZoneID != "zone_cas" || snap.IP != "47.243.1.1" {
+		t.Fatalf("SnapshotIP = (%+v, %v)", snap, err)
+	}
+
+	// 3. CAS guard: if live record changed externally, MoveIP returns current IP WITHOUT issuing PATCH!
+	liveIP = "198.51.100.77"
+	gotIP, err := cli.MoveIP(cfg, snap, "47.243.1.1", "47.246.8.8", "")
+	if err != nil || gotIP != "198.51.100.77" || patchCalls != 0 {
+		t.Fatalf("CAS mismatch should skip PATCH: gotIP=%q err=%v patchCalls=%d", gotIP, err, patchCalls)
+	}
+
+	// 4. CAS match: updates via PATCH and confirms new IP
+	liveIP = "47.243.1.1"
+	gotIP, err = cli.MoveIP(cfg, snap, "47.243.1.1", "47.246.8.8", "")
+	if err != nil || gotIP != "47.246.8.8" || patchCalls != 1 {
+		t.Fatalf("MoveIP failed: gotIP=%q err=%v patchCalls=%d", gotIP, err, patchCalls)
+	}
+}

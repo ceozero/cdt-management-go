@@ -162,6 +162,48 @@ func (s *Server) adminMutate(pattern string, fn func(w http.ResponseWriter, r *h
 	})
 }
 
+func (s *Server) adminEIPGuardMutate(pattern string, fn func(w http.ResponseWriter, r *http.Request, user string) error) {
+	s.adminMutate(pattern, func(w http.ResponseWriter, r *http.Request, user string) error {
+		allowed, release := s.Coord.EnterEIPShared()
+		if !allowed {
+			return httpError(http.StatusConflict, "正在更换 IP，请稍后重试")
+		}
+		defer release()
+		return fn(w, r, user)
+	})
+}
+
+func (s *Server) checkEIPServer(serverID int64, includeCleanup bool) error {
+	if serverID <= 0 {
+		return nil
+	}
+	if s.Store.ListEIPPendingServerIDs(!includeCleanup)[serverID] {
+		return httpError(http.StatusConflict, "此实例正在更换 IP 或清理 IP")
+	}
+	return nil
+}
+
+func (s *Server) checkEIPGroupMembers(memberIDs []int64) error {
+	blocked := s.Store.ListEIPPendingServerIDs(true)
+	for _, sid := range memberIDs {
+		if blocked[sid] {
+			return httpError(http.StatusConflict, "组内有实例正在更换 IP")
+		}
+	}
+	return nil
+}
+
+func (s *Server) checkEIPDNS(row *store.DNSRecord, kind string, targetID int64) error {
+	blocked := s.Store.ListEIPPendingServerIDs(true)
+	if s.Coord.EIPTargetPending(kind, targetID, blocked) {
+		return httpError(http.StatusConflict, "域名关联的实例正在更换 IP")
+	}
+	if row != nil && s.Coord.EIPTargetPending(row.TargetKind, row.TargetID, blocked) {
+		return httpError(http.StatusConflict, "域名关联的实例正在更换 IP")
+	}
+	return nil
+}
+
 func (s *Server) registerRoutes() {
 	// -- System & Setup -------------------------------------------------
 	s.mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, _ *http.Request) {
@@ -226,9 +268,13 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
-	// -- Auth -----------------------------------------------------------
+	// -- Auth & TOTP 2FA ------------------------------------------------
 	s.mux.HandleFunc("POST /api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
 		keys := s.clientKeys(r)
+		clientIP := "unknown"
+		if len(keys) > 0 {
+			clientIP = keys[len(keys)-1]
+		}
 		if s.limiter.RateLimited(keys) {
 			w.Header().Set("Retry-After", "300")
 			handleErr(w, httpError(http.StatusTooManyRequests, "尝试过于频繁，请 5 分钟后再试"))
@@ -241,21 +287,197 @@ func (s *Server) registerRoutes() {
 		}
 		username := strings.TrimSpace(asString(payload["username"]))
 		password := asString(payload["password"])
-		storedUser := s.Store.GetSetting("admin_username", "")
-		storedHash := s.Store.GetSetting("admin_password", "")
+		totpInput := strings.TrimSpace(asString(payload["totp_code"]))
+
+		cfg, _ := s.Store.GetSettings()
+		if cfg == nil {
+			cfg = map[string]string{}
+		}
+		storedUser := cfg["admin_username"]
+		storedHash := cfg["admin_password"]
 
 		pwOK := security.VerifyPassword(password, storedHash)
 		if username == "" || storedUser == "" || username != storedUser || !pwOK {
-			s.limiter.RecordFailure(keys)
+			failCount := s.limiter.RecordFailure(keys)
+			if failCount == 3 || failCount == loginMaxFailures {
+				s.fireLoginAlert(
+					cfg,
+					messages.Ev("登录异常警告"),
+					fmt.Sprintf("来源 IP %s 连续登录失败 %d 次（尝试账号：%s）", clientIP, failCount, sanitizeLoginUsername(username)),
+					"warning",
+				)
+			}
 			handleErr(w, httpError(http.StatusUnauthorized, "用户名或密码不正确"))
 			return
 		}
+
+		usedRecovery := false
+		if cfg["totp_enabled"] == "1" {
+			if totpInput == "" {
+				writeJSON(w, http.StatusOK, map[string]any{"ok": false, "require_2fa": true})
+				return
+			}
+			recUsed, ok2fa, err2fa := s.Store.VerifyAndConsume2FA(totpInput, s.Clk.Now())
+			if err2fa != nil {
+				handleErr(w, err2fa)
+				return
+			}
+			if !ok2fa {
+				failCount := s.limiter.RecordFailure(keys)
+				if failCount == 3 || failCount == loginMaxFailures {
+					s.fireLoginAlert(
+						cfg,
+						messages.Ev("登录异常警告"),
+						fmt.Sprintf("来源 IP %s 连续二步验证失败 %d 次（账号：%s）", clientIP, failCount, sanitizeLoginUsername(username)),
+						"warning",
+					)
+				}
+				handleErr(w, httpError(http.StatusUnauthorized, "二步验证码或恢复码不正确"))
+				return
+			}
+			usedRecovery = recUsed
+		}
+
 		s.limiter.Reset(keys)
+		prevIP := strings.TrimSpace(cfg["last_login_ip"])
+		if clientIP != "" && clientIP != "unknown" && clientIP != prevIP {
+			_ = s.Store.SetSettings(map[string]string{"last_login_ip": clientIP})
+			if prevIP != "" {
+				s.fireLoginAlert(
+					cfg,
+					messages.Ev("新 IP 登录提醒"),
+					fmt.Sprintf("管理员 %s 从新 IP %s 登录（上次 IP：%s）", username, clientIP, prevIP),
+					"info",
+				)
+			}
+		}
+		if usedRecovery {
+			s.fireLoginAlert(
+				cfg,
+				messages.Ev("二步验证恢复码已使用"),
+				fmt.Sprintf("管理员 %s 从 %s 使用一次性恢复码完成登录", username, clientIP),
+				"warning",
+			)
+		}
+
 		if err := s.attachSessionCookies(w, r, username, nil); err != nil {
 			handleErr(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": username})
+	})
+
+	s.adminMutate("POST /api/v1/auth/2fa/setup", func(w http.ResponseWriter, _ *http.Request, user string) error {
+		secret, err := security.GenerateTOTPSecret()
+		if err != nil {
+			return err
+		}
+		uri := security.TOTPURI(secret, user, s.Cfg.Brand)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"secret": secret,
+			"uri":    uri,
+		})
+		return nil
+	})
+
+	s.adminMutate("POST /api/v1/auth/2fa/enable", func(w http.ResponseWriter, r *http.Request, user string) error {
+		keys := s.clientKeys(r)
+		if s.limiter.RateLimited(keys) {
+			w.Header().Set("Retry-After", "300")
+			return httpError(http.StatusTooManyRequests, "尝试过于频繁，请 5 分钟后再试")
+		}
+		if s.Store.GetSetting("totp_enabled", "0") == "1" {
+			return httpError(http.StatusConflict, "已开启二步验证，请先验证关闭后再重新绑定")
+		}
+		payload, err := decodeJSONBody(r)
+		if err != nil {
+			return err
+		}
+		password := asString(payload["password"])
+		secret := strings.ToUpper(strings.Join(strings.Fields(asString(payload["secret"])), ""))
+		code := strings.TrimSpace(asString(payload["code"]))
+		storedHash := s.Store.GetSetting("admin_password", "")
+		if !security.VerifyPassword(password, storedHash) {
+			s.limiter.RecordFailure(keys)
+			return httpError(http.StatusUnauthorized, "当前登录密码不正确")
+		}
+		if err := security.ValidateTOTPSecret(secret); err != nil {
+			return store.Validationf("%s", err.Error())
+		}
+		step, ok := security.VerifyTOTPStep(secret, code, 1, s.Clk.Now())
+		if !ok {
+			s.limiter.RecordFailure(keys)
+			return store.Validationf("6 位动态验证码不正确，请确认验证器时间同步后重试")
+		}
+		recoveryCodes, err := security.GenerateRecoveryCodes(8)
+		if err != nil {
+			return err
+		}
+		hashed := make([]string, len(recoveryCodes))
+		for i, c := range recoveryCodes {
+			hashed[i] = security.HashRecoveryCode(c)
+		}
+		hashedJSON, _ := json.Marshal(hashed)
+		if err := s.Store.SetSettings(map[string]string{
+			"totp_enabled":        "1",
+			"totp_secret":         secret,
+			"totp_recovery_codes": string(hashedJSON),
+			"totp_last_step":      strconv.FormatInt(step, 10),
+		}); err != nil {
+			return err
+		}
+		s.limiter.Reset(keys)
+		cfg, _ := s.Store.GetSettings()
+		s.fireLoginAlert(cfg, messages.Ev("已开启二步验证"), fmt.Sprintf("管理员 %s 已启用 TOTP 登录保护", user), "info")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":             true,
+			"recovery_codes": recoveryCodes,
+		})
+		return nil
+	})
+
+	s.adminMutate("POST /api/v1/auth/2fa/disable", func(w http.ResponseWriter, r *http.Request, user string) error {
+		keys := s.clientKeys(r)
+		if s.limiter.RateLimited(keys) {
+			w.Header().Set("Retry-After", "300")
+			return httpError(http.StatusTooManyRequests, "尝试过于频繁，请 5 分钟后再试")
+		}
+		payload, err := decodeJSONBody(r)
+		if err != nil {
+			return err
+		}
+		password := asString(payload["password"])
+		code := strings.TrimSpace(asString(payload["code"]))
+		cfg, _ := s.Store.GetSettings()
+		if cfg == nil {
+			cfg = map[string]string{}
+		}
+		if !security.VerifyPassword(password, cfg["admin_password"]) {
+			s.limiter.RecordFailure(keys)
+			return httpError(http.StatusUnauthorized, "当前登录密码不正确")
+		}
+		if cfg["totp_enabled"] == "1" {
+			_, ok, err2fa := s.Store.VerifyAndConsume2FA(code, s.Clk.Now())
+			if err2fa != nil {
+				return err2fa
+			}
+			if !ok {
+				s.limiter.RecordFailure(keys)
+				return store.Validationf("请提供正确的 6 位验证码或恢复码以关闭二步验证")
+			}
+		}
+		if err := s.Store.SetSettings(map[string]string{
+			"totp_enabled":        "0",
+			"totp_secret":         "",
+			"totp_recovery_codes": "",
+			"totp_last_step":      "",
+		}); err != nil {
+			return err
+		}
+		s.limiter.Reset(keys)
+		s.fireLoginAlert(cfg, messages.Ev("已关闭二步验证"), fmt.Sprintf("管理员 %s 已停用 TOTP 登录保护", user), "warning")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return nil
 	})
 
 	s.adminMutate("POST /api/v1/auth/logout", func(w http.ResponseWriter, r *http.Request, _ string) error {
@@ -304,13 +526,14 @@ func (s *Server) registerRoutes() {
 		managed, _ := s.Coord.ManagedMap()
 		books := s.Coord.DNSRecordBooks()
 		cards := s.Coord.DNSBooksForCards(nowTS, &books)
+		eipStates := s.Store.ListEIPSummaries()
 
 		srvList, _ := s.Store.ListServers(false)
 		srvByID := make(map[int64]store.Server, len(srvList))
 		srvSummaries := make([]map[string]any, 0, len(srvList))
 		for _, srv := range srvList {
 			srvByID[srv.ID] = srv
-			srvSummaries = append(srvSummaries, s.serializeServerSummary(srv, managed, cards, cfg))
+			srvSummaries = append(srvSummaries, s.serializeServerSummary(srv, managed, cards, cfg, eipStates))
 		}
 
 		keepList, _ := s.Store.ListKeepalives()
@@ -322,7 +545,7 @@ func (s *Server) registerRoutes() {
 		grpList, _ := s.Store.ListShiftGroups()
 		grpSummaries := make([]map[string]any, 0, len(grpList))
 		for _, g := range grpList {
-			grpSummaries = append(grpSummaries, s.serializeShiftGroup(g, cfg, nowTS, managed, &books, srvByID))
+			grpSummaries = append(grpSummaries, s.serializeShiftGroup(g, cfg, nowTS, managed, &books, srvByID, eipStates))
 		}
 
 		evs, _ := s.Store.ListEvents(overviewEventLimit, "", "", 0)
@@ -350,13 +573,14 @@ func (s *Server) registerRoutes() {
 				"telegram": hasCh("telegram"),
 				"email":    hasCh("email"),
 				"webhook":  hasCh("webhook"),
+				"bark":     hasCh("bark"),
 			},
 			"events": evs,
 		})
 		return nil
 	})
 
-	s.adminMutate("POST /api/v1/reconcile", func(w http.ResponseWriter, _ *http.Request, _ string) error {
+	s.adminEIPGuardMutate("POST /api/v1/reconcile", func(w http.ResponseWriter, _ *http.Request, _ string) error {
 		results, busy := s.Coord.ReconcileAll()
 		if busy {
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -382,19 +606,20 @@ func (s *Server) registerRoutes() {
 		cfg, _ := s.Store.GetSettings()
 		managed, _ := s.Coord.ManagedMap()
 		cards := s.Coord.DNSBooksForCards(s.Clk.UnixFloat(), nil)
+		eipStates := s.Store.ListEIPSummaries()
 		list, err := s.Store.ListServers(false)
 		if err != nil {
 			return err
 		}
 		items := make([]map[string]any, 0, len(list))
 		for _, srv := range list {
-			items = append(items, s.serializeServerSummary(srv, managed, cards, cfg))
+			items = append(items, s.serializeServerSummary(srv, managed, cards, cfg, eipStates))
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": items})
 		return nil
 	})
 
-	s.adminMutate("POST /api/v1/servers", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("POST /api/v1/servers", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		payload, err := decodeJSONBody(r)
 		if err != nil {
 			return err
@@ -406,6 +631,19 @@ func (s *Server) registerRoutes() {
 				return err
 			}
 			id = int64(parsedID)
+		}
+		if id > 0 && s.Store.ListEIPPendingServerIDs(false)[id] {
+			if curSrv, _ := s.Store.GetServer(id, true); curSrv != nil {
+				nextAK := strings.TrimSpace(asString(payload["access_key_id"]))
+				if nextAK == "" {
+					nextAK = curSrv.AccessKeyID
+				}
+				nextInst := strings.TrimSpace(asString(payload["instance_id"]))
+				nextReg := strings.TrimSpace(asString(payload["region_id"]))
+				if nextAK != curSrv.AccessKeyID || nextInst != curSrv.InstanceID || nextReg != curSrv.RegionID {
+					return httpError(http.StatusConflict, "公网 IP 操作收尾前不能修改 AccessKey ID、实例 ID 或地域")
+				}
+			}
 		}
 		var quotaPtr, threshPtr *float64
 		if qRaw, ok := payload["quota_gb"]; ok && qRaw != nil && asString(qRaw) != "" {
@@ -673,10 +911,13 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	s.adminMutate("DELETE /api/v1/servers/{server_id}", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("DELETE /api/v1/servers/{server_id}", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		sid, err := strconv.ParseInt(r.PathValue("server_id"), 10, 64)
 		if err != nil {
 			return store.Validationf("服务器 ID 无效")
+		}
+		if err := s.checkEIPServer(sid, true); err != nil {
+			return err
 		}
 		if err := s.Store.DeleteServer(sid); err != nil {
 			return err
@@ -685,10 +926,13 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	s.adminMutate("POST /api/v1/servers/{server_id}/refresh", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("POST /api/v1/servers/{server_id}/refresh", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		sid, err := strconv.ParseInt(r.PathValue("server_id"), 10, 64)
 		if err != nil {
 			return store.Validationf("服务器 ID 无效")
+		}
+		if err := s.checkEIPServer(sid, true); err != nil {
+			return err
 		}
 		res, err := s.Coord.RefreshSingleServer(sid)
 		if err != nil {
@@ -717,10 +961,13 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	s.adminMutate("POST /api/v1/servers/{server_id}/actions/{action}", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("POST /api/v1/servers/{server_id}/actions/{action}", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		sid, err := strconv.ParseInt(r.PathValue("server_id"), 10, 64)
 		if err != nil {
 			return store.Validationf("服务器 ID 无效")
+		}
+		if err := s.checkEIPServer(sid, false); err != nil {
+			return err
 		}
 		action := r.PathValue("action")
 		res, err := s.Coord.ManualServerAction(sid, action)
@@ -728,6 +975,86 @@ func (s *Server) registerRoutes() {
 			return err
 		}
 		writeJSON(w, http.StatusOK, res)
+		return nil
+	})
+
+	// -- One-Click EIP Replacement / Rollback / Release -----------------
+	s.adminGET("GET /api/v1/servers/{server_id}/replace-eip", func(w http.ResponseWriter, r *http.Request, _ string) error {
+		sid, err := strconv.ParseInt(r.PathValue("server_id"), 10, 64)
+		if err != nil {
+			return store.Validationf("服务器 ID 无效")
+		}
+		var evID int64
+		if rawEv := r.URL.Query().Get("event_id"); rawEv != "" {
+			evID, _ = strconv.ParseInt(rawEv, 10, 64)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"operation": s.Coord.EIPStatus(sid, evID),
+		})
+		return nil
+	})
+
+	s.adminGET("GET /api/v1/servers/{server_id}/replace-eip/preview", func(w http.ResponseWriter, r *http.Request, _ string) error {
+		allowed, release := s.Coord.EnterEIPShared()
+		if !allowed {
+			return httpError(http.StatusConflict, "正在更换 IP，请稍后重试")
+		}
+		defer release()
+		sid, err := strconv.ParseInt(r.PathValue("server_id"), 10, 64)
+		if err != nil {
+			return store.Validationf("服务器 ID 无效")
+		}
+		force := r.URL.Query().Get("force") == "1" || strings.EqualFold(r.URL.Query().Get("force"), "true")
+		writeJSON(w, http.StatusOK, s.Coord.PreviewEIP(sid, force))
+		return nil
+	})
+
+	s.adminMutate("POST /api/v1/servers/{server_id}/replace-eip", func(w http.ResponseWriter, r *http.Request, _ string) error {
+		sid, err := strconv.ParseInt(r.PathValue("server_id"), 10, 64)
+		if err != nil {
+			return store.Validationf("服务器 ID 无效")
+		}
+		payload, err := decodeJSONBody(r)
+		if err != nil {
+			return err
+		}
+		op, err := s.Coord.EnqueueEIP(
+			sid,
+			asString(payload["request_id"]),
+			asString(payload["expected_ip"]),
+			asString(payload["confirmation"]),
+			asBool(payload["keep_old"], false),
+		)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+		return nil
+	})
+
+	s.adminMutate("POST /api/v1/servers/{server_id}/replace-eip/rollback", func(w http.ResponseWriter, r *http.Request, _ string) error {
+		sid, err := strconv.ParseInt(r.PathValue("server_id"), 10, 64)
+		if err != nil {
+			return store.Validationf("服务器 ID 无效")
+		}
+		op, err := s.Coord.RequestEIPRollback(sid)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"operation": op})
+		return nil
+	})
+
+	s.adminMutate("POST /api/v1/servers/{server_id}/replace-eip/release-old", func(w http.ResponseWriter, r *http.Request, _ string) error {
+		sid, err := strconv.ParseInt(r.PathValue("server_id"), 10, 64)
+		if err != nil {
+			return store.Validationf("服务器 ID 无效")
+		}
+		op, err := s.Coord.RequestEIPReleaseOld(sid)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"operation": op})
 		return nil
 	})
 
@@ -840,7 +1167,7 @@ func (s *Server) registerRoutes() {
 		return engine.ParseKeepaliveWindow(asString(payload["start_time"]), asString(payload["end_time"]), sd, ed)
 	}
 
-	s.adminMutate("POST /api/v1/keepalives", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("POST /api/v1/keepalives", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		payload, err := decodeJSONBody(r)
 		if err != nil {
 			return err
@@ -850,6 +1177,9 @@ func (s *Server) registerRoutes() {
 			return store.Validationf("请选择服务器")
 		}
 		sid := int64(sidInt)
+		if err := s.checkEIPServer(sid, false); err != nil {
+			return err
+		}
 		if err := s.Coord.EnsureFree([]int64{sid}, engine.OwnerKeepalive, 0, s.serverLabelsMap()); err != nil {
 			return err
 		}
@@ -865,7 +1195,7 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	s.adminMutate("POST /api/v1/keepalives/{keepalive_id}", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("POST /api/v1/keepalives/{keepalive_id}", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		kid, err := strconv.ParseInt(r.PathValue("keepalive_id"), 10, 64)
 		if err != nil {
 			return store.Validationf("保活任务 ID 无效")
@@ -873,6 +1203,9 @@ func (s *Server) registerRoutes() {
 		existing, _ := s.Store.GetKeepalive(kid)
 		if existing == nil {
 			return store.Validationf("保活任务不存在")
+		}
+		if err := s.checkEIPServer(existing.ServerID, false); err != nil {
+			return err
 		}
 		payload, err := decodeJSONBody(r)
 		if err != nil {
@@ -892,10 +1225,17 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	s.adminMutate("POST /api/v1/keepalives/{keepalive_id}/toggle", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("POST /api/v1/keepalives/{keepalive_id}/toggle", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		kid, err := strconv.ParseInt(r.PathValue("keepalive_id"), 10, 64)
 		if err != nil {
 			return store.Validationf("保活任务 ID 无效")
+		}
+		existing, _ := s.Store.GetKeepalive(kid)
+		if existing == nil {
+			return httpError(http.StatusNotFound, "保活任务不存在")
+		}
+		if err := s.checkEIPServer(existing.ServerID, false); err != nil {
+			return err
 		}
 		payload, err := decodeJSONBody(r)
 		if err != nil {
@@ -908,10 +1248,15 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	s.adminMutate("DELETE /api/v1/keepalives/{keepalive_id}", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("DELETE /api/v1/keepalives/{keepalive_id}", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		kid, err := strconv.ParseInt(r.PathValue("keepalive_id"), 10, 64)
 		if err != nil {
 			return store.Validationf("保活任务 ID 无效")
+		}
+		if existing, _ := s.Store.GetKeepalive(kid); existing != nil {
+			if err := s.checkEIPServer(existing.ServerID, false); err != nil {
+				return err
+			}
 		}
 		if err := s.Store.DeleteKeepalive(kid); err != nil {
 			return err
@@ -925,6 +1270,7 @@ func (s *Server) registerRoutes() {
 		cfg, _ := s.Store.GetSettings()
 		nowTS := s.Clk.UnixFloat()
 		books := s.Coord.DNSRecordBooks()
+		eipStates := s.Store.ListEIPSummaries()
 		srvList, _ := s.Store.ListServers(false)
 		srvByID := make(map[int64]store.Server, len(srvList))
 		for _, srv := range srvList {
@@ -936,13 +1282,13 @@ func (s *Server) registerRoutes() {
 		}
 		items := make([]map[string]any, 0, len(groups))
 		for _, g := range groups {
-			items = append(items, s.serializeShiftGroup(g, cfg, nowTS, nil, &books, srvByID))
+			items = append(items, s.serializeShiftGroup(g, cfg, nowTS, nil, &books, srvByID, eipStates))
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": items})
 		return nil
 	})
 
-	s.adminMutate("POST /api/v1/groups", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("POST /api/v1/groups", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		payload, err := decodeJSONBody(r)
 		if err != nil {
 			return err
@@ -1014,6 +1360,9 @@ func (s *Server) registerRoutes() {
 		if err := s.Coord.EnsureFree(memberServerIDs, engine.OwnerShift, groupID, labels); err != nil {
 			return err
 		}
+		if err := s.checkEIPGroupMembers(memberServerIDs); err != nil {
+			return err
+		}
 		ddnsRec := strings.TrimSpace(asString(payload["ddns_record"]))
 		if _, hasDDNSKey := payload["ddns_record"]; hasDDNSKey {
 			if err := s.checkDDNSRecordFree(engine.DNSTargetGroup, groupID, ddnsRec); err != nil {
@@ -1052,13 +1401,21 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	s.adminMutate("DELETE /api/v1/groups/{group_id}", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("DELETE /api/v1/groups/{group_id}", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		gid, err := strconv.ParseInt(r.PathValue("group_id"), 10, 64)
 		if err != nil {
 			return store.Validationf("换班组 ID 无效")
 		}
-		if g, _ := s.Store.GetShiftGroup(gid); g == nil {
+		g, _ := s.Store.GetShiftGroup(gid)
+		if g == nil {
 			return httpError(http.StatusNotFound, "换班组不存在")
+		}
+		var mids []int64
+		for _, m := range g.Members {
+			mids = append(mids, m.ServerID)
+		}
+		if err := s.checkEIPGroupMembers(mids); err != nil {
+			return err
 		}
 		res, err := s.Coord.DissolveShiftGroup(gid)
 		if err != nil {
@@ -1068,10 +1425,19 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	s.adminMutate("POST /api/v1/groups/{group_id}/switch", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("POST /api/v1/groups/{group_id}/switch", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		gid, err := strconv.ParseInt(r.PathValue("group_id"), 10, 64)
 		if err != nil {
 			return store.Validationf("换班组 ID 无效")
+		}
+		if g, _ := s.Store.GetShiftGroup(gid); g != nil {
+			var mids []int64
+			for _, m := range g.Members {
+				mids = append(mids, m.ServerID)
+			}
+			if err := s.checkEIPGroupMembers(mids); err != nil {
+				return err
+			}
 		}
 		res, err := s.Coord.ManualSwitchShiftGroup(gid)
 		if err != nil {
@@ -1087,7 +1453,7 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	s.adminMutate("POST /api/v1/balances", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("POST /api/v1/balances", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		payload, err := decodeJSONBody(r)
 		if err != nil {
 			return err
@@ -1143,6 +1509,9 @@ func (s *Server) registerRoutes() {
 		if err := s.Coord.EnsureFree(memberServerIDs, engine.OwnerBalance, groupID, s.serverLabelsMap()); err != nil {
 			return err
 		}
+		if err := s.checkEIPGroupMembers(memberServerIDs); err != nil {
+			return err
+		}
 		ddnsRec := strings.TrimSpace(asString(payload["ddns_record"]))
 		if _, hasDDNSKey := payload["ddns_record"]; hasDDNSKey {
 			if err := s.checkDDNSRecordFree(engine.DNSTargetBalance, groupID, ddnsRec); err != nil {
@@ -1183,13 +1552,21 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	s.adminMutate("DELETE /api/v1/balances/{group_id}", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("DELETE /api/v1/balances/{group_id}", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		gid, err := strconv.ParseInt(r.PathValue("group_id"), 10, 64)
 		if err != nil {
 			return store.Validationf("均衡组 ID 无效")
 		}
-		if g, _ := s.Store.GetBalanceGroup(gid); g == nil {
+		g, _ := s.Store.GetBalanceGroup(gid)
+		if g == nil {
 			return httpError(http.StatusNotFound, "均衡组不存在")
+		}
+		var mids []int64
+		for _, m := range g.Members {
+			mids = append(mids, m.ServerID)
+		}
+		if err := s.checkEIPGroupMembers(mids); err != nil {
+			return err
 		}
 		res, err := s.Coord.DissolveBalanceGroup(gid)
 		if err != nil {
@@ -1199,10 +1576,19 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	s.adminMutate("POST /api/v1/balances/{group_id}/switch", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("POST /api/v1/balances/{group_id}/switch", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		gid, err := strconv.ParseInt(r.PathValue("group_id"), 10, 64)
 		if err != nil {
 			return store.Validationf("均衡组 ID 无效")
+		}
+		if g, _ := s.Store.GetBalanceGroup(gid); g != nil {
+			var mids []int64
+			for _, m := range g.Members {
+				mids = append(mids, m.ServerID)
+			}
+			if err := s.checkEIPGroupMembers(mids); err != nil {
+				return err
+			}
 		}
 		cfg, _ := s.Store.GetSettings()
 		res, err := s.Coord.ManualSwitchBalance(gid, cfg, "manual")
@@ -1281,7 +1667,7 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	s.adminMutate("POST /api/v1/dns/records/{record}/type", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("POST /api/v1/dns/records/{record}/type", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		rec := r.PathValue("record")
 		row, err := s.Store.GetDNSRecord(rec)
 		if err != nil {
@@ -1289,6 +1675,9 @@ func (s *Server) registerRoutes() {
 		}
 		if row == nil {
 			return httpError(http.StatusNotFound, "记录不存在")
+		}
+		if err := s.checkEIPDNS(row, "", 0); err != nil {
+			return err
 		}
 		payload, err := decodeJSONBody(r)
 		if err != nil {
@@ -1306,7 +1695,7 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	s.adminMutate("DELETE /api/v1/dns/records/{record}", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("DELETE /api/v1/dns/records/{record}", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		rec := r.PathValue("record")
 		row, err := s.Store.GetDNSRecord(rec)
 		if err != nil {
@@ -1314,6 +1703,9 @@ func (s *Server) registerRoutes() {
 		}
 		if row == nil {
 			return httpError(http.StatusNotFound, "记录不存在")
+		}
+		if err := s.checkEIPDNS(row, "", 0); err != nil {
+			return err
 		}
 		cfg, _ := s.Store.GetSettings()
 		if err := s.Coord.RemoveDNSRecord(rec, cfg); err != nil {
@@ -1332,7 +1724,7 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	s.adminMutate("POST /api/v1/dns/records/{record}/bind", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("POST /api/v1/dns/records/{record}/bind", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		rec := r.PathValue("record")
 		payload, err := decodeJSONBody(r)
 		if err != nil {
@@ -1342,6 +1734,10 @@ func (s *Server) registerRoutes() {
 		tid, _ := asIntStrict(payload["id"], "绑定目标 ID")
 		if kind != "" && tid <= 0 {
 			return store.Validationf("请选择绑定目标")
+		}
+		existingRow, _ := s.Store.GetDNSRecord(rec)
+		if err := s.checkEIPDNS(existingRow, kind, int64(tid)); err != nil {
+			return err
 		}
 		cfg, _ := s.Store.GetSettings()
 		s.Coord.SyncDNSRegistry(cfg)
@@ -1353,8 +1749,12 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	s.adminMutate("POST /api/v1/dns/records/{record}/sync", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminEIPGuardMutate("POST /api/v1/dns/records/{record}/sync", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		rec := r.PathValue("record")
+		existingRow, _ := s.Store.GetDNSRecord(rec)
+		if err := s.checkEIPDNS(existingRow, "", 0); err != nil {
+			return err
+		}
 		cfg, _ := s.Store.GetSettings()
 		if cfg["ddns_enabled"] != "1" {
 			return httpError(http.StatusBadRequest, "DDNS 未启用，请先在设置里打开")
@@ -1369,7 +1769,7 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	s.adminMutate("POST /api/v1/dns/sync", func(w http.ResponseWriter, _ *http.Request, _ string) error {
+	s.adminEIPGuardMutate("POST /api/v1/dns/sync", func(w http.ResponseWriter, _ *http.Request, _ string) error {
 		cfg, _ := s.Store.GetSettings()
 		if cfg["ddns_enabled"] != "1" {
 			return httpError(http.StatusBadRequest, "DDNS 未启用，请先在设置里打开")
@@ -1431,7 +1831,9 @@ func (s *Server) registerRoutes() {
 			"admin_username":          cfg["admin_username"],
 			"theme":                   theme,
 			"skin":                    skin,
+			"privacy_mask":            cfg["privacy_mask"] == "1",
 			"timezone":                cfg["timezone"],
+			"public_url":              cfg["public_url"],
 			"traffic_threshold_pct":   cfg["traffic_threshold_pct"],
 			"reconcile_interval":      cfg["reconcile_interval"],
 			"reconcile_offset":        reconcileOffset,
@@ -1448,6 +1850,10 @@ func (s *Server) registerRoutes() {
 			"notify_on_limit_stop":    cfg["notify_on_limit_stop"] == "1",
 			"notify_on_error":         cfg["notify_on_error"] == "1",
 			"notify_on_keepalive":     cfg["notify_on_keepalive"] == "1",
+			"notify_on_login":         cfg["notify_on_login"] != "0",
+			"totp_enabled":            cfg["totp_enabled"] == "1",
+			"totp_recovery_remaining": len(parseRecoveryHashes(cfg["totp_recovery_codes"])),
+			"last_login_ip":           cfg["last_login_ip"],
 			"notify_on_spike":         cfg["notify_on_spike"] != "0",
 			"notify_on_billing_alert": cfg["notify_on_billing_alert"] != "0",
 			"traffic_spike_gb_ph":     defaultIfEmpty(cfg["traffic_spike_gb_ph"], "0"),
@@ -1491,6 +1897,15 @@ func (s *Server) registerRoutes() {
 				"method":             whMethod,
 				"headers_configured": cfg["notify_wh_headers"] != "",
 				"body":               cfg["notify_wh_body"],
+			},
+			"bark": map[string]any{
+				"enabled":                   cfg["notify_bark_enabled"] == "1",
+				"url":                       cfg["notify_bark_url"],
+				"device_key_configured":     cfg["notify_bark_device_key"] != "",
+				"group":                     cfg["notify_bark_group"],
+				"sound":                     cfg["notify_bark_sound"],
+				"basic_username":            cfg["notify_bark_basic_username"],
+				"basic_password_configured": cfg["notify_bark_basic_password"] != "",
 			},
 			"channels":  channels,
 			"sdk_ready": s.Coord.Aliyun.SDKReady(),
@@ -1537,6 +1952,19 @@ func (s *Server) registerRoutes() {
 				return store.Validationf("皮肤只能是 classic / glass")
 			}
 			updates["skin"] = sk
+		}
+		putBool("privacy_mask", payload["privacy_mask"])
+		if rawPub, ok := payload["public_url"]; ok && rawPub != nil {
+			u := strings.TrimRight(strings.TrimSpace(asString(rawPub)), "/")
+			if u != "" {
+				if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+					return store.Validationf("对外访问地址要以 http:// 或 https:// 开头")
+				}
+				if len([]rune(u)) > 200 {
+					return store.Validationf("对外访问地址过长")
+				}
+			}
+			updates["public_url"] = u
 		}
 		if rawPct, ok := payload["traffic_threshold_pct"]; ok && rawPct != nil {
 			pct, err := asIntStrict(rawPct, "流量阈值百分比")
@@ -1606,6 +2034,7 @@ func (s *Server) registerRoutes() {
 			"notify_on_limit_stop",
 			"notify_on_error",
 			"notify_on_keepalive",
+			"notify_on_login",
 			"notify_on_spike",
 			"notify_on_billing_alert",
 			"preempt_advance_switch",
@@ -1715,6 +2144,34 @@ func (s *Server) registerRoutes() {
 			}
 		}
 
+		if barkMap, ok := payload["bark"].(map[string]any); ok {
+			putBool("notify_bark_enabled", barkMap["enabled"])
+			if rawURL, hasURL := barkMap["url"]; hasURL && rawURL != nil {
+				trimmedURL := strings.TrimSpace(asString(rawURL))
+				if trimmedURL != "" {
+					if _, uErr := notify.ValidateBarkURL(trimmedURL); uErr != nil {
+						return uErr
+					}
+				}
+				updates["notify_bark_url"] = trimmedURL
+			}
+			putStr("notify_bark_group", barkMap["group"])
+			putStr("notify_bark_sound", barkMap["sound"])
+			if rawUser, hasUser := barkMap["basic_username"]; hasUser && rawUser != nil {
+				u := strings.TrimSpace(asString(rawUser))
+				if strings.ContainsAny(u, ":\r\n") {
+					return store.Validationf("Bark Basic 认证用户名不能包含冒号或换行符")
+				}
+				updates["notify_bark_basic_username"] = u
+			}
+			if dk := strings.TrimSpace(asString(barkMap["device_key"])); dk != "" {
+				updates["notify_bark_device_key"] = dk
+			}
+			if bp := asString(barkMap["basic_password"]); bp != "" {
+				updates["notify_bark_basic_password"] = bp
+			}
+		}
+
 		var bumpedEpoch *int64
 		var newSessionUser string
 		newUsername := strings.TrimSpace(asString(payload["new_username"]))
@@ -1726,7 +2183,7 @@ func (s *Server) registerRoutes() {
 			}
 			if newUsername != s.Store.GetSetting("admin_username", "") {
 				updates["admin_username"] = newUsername
-				ep := s.Clk.Unix()
+				ep := max(s.Clk.Unix(), s.sessionEpoch()+1)
 				bumpedEpoch = &ep
 				updates["session_epoch"] = strconv.FormatInt(ep, 10)
 				newSessionUser = newUsername
@@ -1741,7 +2198,7 @@ func (s *Server) registerRoutes() {
 				return err
 			}
 			updates["admin_password"] = pwHash
-			ep := s.Clk.Unix()
+			ep := max(s.Clk.Unix(), s.sessionEpoch()+1)
 			bumpedEpoch = &ep
 			updates["session_epoch"] = strconv.FormatInt(ep, 10)
 		}
@@ -1806,7 +2263,7 @@ func (s *Server) registerRoutes() {
 			return nil
 		}
 
-		if channel != "telegram" && channel != "email" && channel != "webhook" {
+		if channel != "telegram" && channel != "email" && channel != "webhook" && channel != "bark" {
 			return store.Validationf("未知渠道")
 		}
 		tz := cfg["timezone"]
@@ -1831,67 +2288,141 @@ func (s *Server) registerRoutes() {
 		return nil
 	})
 
-	// -- Encrypted Backup Export & Live Restore -------------------------
-	s.adminMutate("POST /api/v1/backup/export", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	// -- Encrypted Backup Export, Preview & Live Restore ----------------
+	extractBackupRawBytes := func(payload map[string]any) ([]byte, error) {
+		for _, field := range []string{"content", "backup"} {
+			if content, ok := payload[field]; ok && content != nil {
+				switch v := content.(type) {
+				case string:
+					if strings.TrimSpace(v) != "" {
+						return []byte(v), nil
+					}
+				case map[string]any:
+					b, err := json.Marshal(v)
+					if err != nil {
+						return nil, store.Validationf("备份文件格式无效")
+					}
+					return b, nil
+				}
+			}
+		}
+		if dataB64 := strings.TrimSpace(asString(payload["data_b64"])); dataB64 != "" {
+			decoded, err := base64.StdEncoding.DecodeString(dataB64)
+			if err != nil {
+				return nil, store.Validationf("备份文件编码格式无效")
+			}
+			return decoded, nil
+		}
+		return nil, store.Validationf("请选择备份文件")
+	}
+
+	s.adminMutate("POST /api/v1/backup/export", func(w http.ResponseWriter, r *http.Request, user string) error {
+		keys := s.clientKeys(r)
+		if s.limiter.RateLimited(keys) {
+			w.Header().Set("Retry-After", "300")
+			return httpError(http.StatusTooManyRequests, "尝试过于频繁，请 5 分钟后再试")
+		}
 		payload, err := decodeJSONBody(r)
 		if err != nil {
 			return err
 		}
 		curPw := asString(payload["current_password"])
-		passphrase := asString(payload["passphrase"])
 		storedHash := s.Store.GetSetting("admin_password", "")
 		if curPw == "" || !security.VerifyPassword(curPw, storedHash) {
+			s.limiter.RecordFailure(keys)
 			return httpError(http.StatusUnauthorized, "当前管理员登录密码不正确")
 		}
-		envelope, err := s.Store.ExportEncryptedBackup(passphrase)
+		s.limiter.Reset(keys)
+		passphrase := asString(payload["passphrase"])
+		env, summary, envBytes, err := s.Store.ExportLogicalBackup(passphrase, version.Version)
 		if err != nil {
 			return err
 		}
-		fname := fmt.Sprintf("cdt-backup-%s.cdtbackup", s.Clk.Now().Format("20060102-150405"))
+		fname := fmt.Sprintf("cdt-backup-%s.cdtbackup.json", s.Clk.Now().Format("20060102-150405"))
+		c := summary.Counts
 		s.Store.AddEvent(store.AddEventOpts{
 			Kind:   "system",
-			Title:  messages.Ev("加密备份已导出"),
-			Detail: "已导出 / " + fname,
+			Title:  messages.Ev("配置已导出加密备份"),
+			Detail: fmt.Sprintf("管理员 %s 导出：%d 台实例、%d 换班组、%d 均衡组、%d 条 DNS", user, c.Servers, c.ShiftGroups, c.BalanceGroups, c.DNSRecords),
 		})
 		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
 			"filename": fname,
-			"data_b64": base64.StdEncoding.EncodeToString(envelope),
+			"summary":  summary,
+			"backup":   env,
+			"data_b64": base64.StdEncoding.EncodeToString(envBytes),
 		})
 		return nil
 	})
 
-	s.adminMutate("POST /api/v1/backup/import", func(w http.ResponseWriter, r *http.Request, _ string) error {
+	s.adminMutate("POST /api/v1/backup/preview", func(w http.ResponseWriter, r *http.Request, _ string) error {
 		payload, err := decodeJSONBodyLimit(r, 32<<20)
 		if err != nil {
 			return err
 		}
-		dataB64 := strings.TrimSpace(asString(payload["data_b64"]))
-		passphrase := asString(payload["passphrase"])
-		if dataB64 == "" {
-			return store.Validationf("请选择备份文件")
-		}
-		envelope, err := base64.StdEncoding.DecodeString(dataB64)
-		if err != nil {
-			return store.Validationf("备份文件编码格式无效")
-		}
-		restoredAdmin, err := s.Store.ImportEncryptedBackup(envelope, passphrase, s.Cfg.ReconcileInterval)
+		rawBytes, err := extractBackupRawBytes(payload)
 		if err != nil {
 			return err
 		}
+		passphrase := asString(payload["passphrase"])
+		summary, err := s.Store.PreviewEncryptedBackup(rawBytes, passphrase)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"summary": summary,
+		})
+		return nil
+	})
+
+	handleRestore := func(w http.ResponseWriter, r *http.Request, user string, alwaysReissueCookie bool) error {
+		if len(s.Store.ListEIPPendingServerIDs(false)) > 0 {
+			return httpError(http.StatusConflict, "当前存在未完成的公网 IP 操作，请等待收尾后再恢复备份")
+		}
+		payload, err := decodeJSONBodyLimit(r, 32<<20)
+		if err != nil {
+			return err
+		}
+		rawBytes, err := extractBackupRawBytes(payload)
+		if err != nil {
+			return err
+		}
+		passphrase := asString(payload["passphrase"])
+		summary, adminUser, sessionSwapped, err := s.Store.RestoreAnyEncryptedBackup(rawBytes, passphrase, s.Cfg.ReconcileInterval)
+		if err != nil {
+			return err
+		}
+		s.Coord.ResetRuntimeCaches()
 		if freshCfg, gErr := s.Store.GetSettings(); gErr == nil {
 			s.Coord.SyncDNSRegistry(freshCfg)
 		}
+		c := summary.Counts
 		s.Store.AddEvent(store.AddEventOpts{
 			Kind:   "system",
-			Title:  messages.Ev("加密备份已恢复"),
-			Detail: "已恢复全量数据与主密钥 / 管理员 " + restoredAdmin,
+			Title:  messages.Ev("已从加密备份恢复配置"),
+			Detail: fmt.Sprintf("管理员 %s 恢复：%d 台实例、%d 换班组、%d 均衡组、%d 条 DNS", user, c.Servers, c.ShiftGroups, c.BalanceGroups, c.DNSRecords),
 		})
-		if err := s.attachSessionCookies(w, r, restoredAdmin, nil); err != nil {
-			return err
+		if sessionSwapped || alwaysReissueCookie {
+			if err := s.attachSessionCookies(w, r, adminUser, nil); err != nil {
+				return err
+			}
 		}
 		s.WakeScheduler()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": restoredAdmin})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"username": adminUser,
+			"summary":  summary,
+		})
 		return nil
+	}
+
+	s.adminEIPGuardMutate("POST /api/v1/backup/restore", func(w http.ResponseWriter, r *http.Request, user string) error {
+		return handleRestore(w, r, user, false)
+	})
+
+	s.adminEIPGuardMutate("POST /api/v1/backup/import", func(w http.ResponseWriter, r *http.Request, user string) error {
+		return handleRestore(w, r, user, true)
 	})
 
 	// -- Events & SSE Stream --------------------------------------------

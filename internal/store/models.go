@@ -103,6 +103,7 @@ type Server struct {
 	AccessKeyID       string
 	AccessKeySecret   string // populated only when decryptSecret=true
 	AccessKeyMasked   string // populated when decryptSecret=false
+	AccessKeyIDMasked string // populated when decryptSecret=false
 	SecretConfigured  bool
 	RegionID          string
 	Site              string

@@ -626,3 +626,276 @@ sseLoop:
 		}
 	}
 }
+
+func TestTOTP2FALoginAlertsSkipAppearanceEventsBackupRestoreAndEIPAPI(t *testing.T) {
+	ts, st, clk := newTestHTTPServer(t)
+	jar, _ := cookiejar.New(nil)
+	cli := &http.Client{Jar: jar}
+
+	// 1. Setup admin
+	resp, _ := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/setup", "", map[string]any{
+		"username": "admin",
+		"password": "StrongPassword123!",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("setup status = %d", resp.StatusCode)
+	}
+	csrf := csrfCookieOf(cli, ts.URL)
+
+	// 2. Changing theme / skin / privacy_mask MUST NOT create "配置已更新" event
+	resp, _ = doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/settings", csrf, map[string]any{
+		"theme":        "dark",
+		"skin":         "glass",
+		"privacy_mask": true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("update appearance settings status = %d", resp.StatusCode)
+	}
+	evs, _ := st.ListEvents(20, "", "", 0)
+	for _, ev := range evs {
+		if strings.Contains(ev.Title, "配置已更新") {
+			t.Fatalf("switching theme/skin/privacy_mask should NOT write 配置已更新 event, got %+v", ev)
+		}
+	}
+
+	// 3. Enable TOTP 2FA -> verify require_2fa -> login via TOTP -> login via Recovery Code -> disable 2FA
+	resp, setup2FA := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/auth/2fa/setup", csrf, map[string]any{})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("2fa setup status = %d", resp.StatusCode)
+	}
+	secret := asString(setup2FA["secret"])
+	if len(secret) < 16 || !strings.HasPrefix(asString(setup2FA["uri"]), "otpauth://totp/") {
+		t.Fatalf("invalid 2fa setup payload: %+v", setup2FA)
+	}
+	codeNow, err := security.TOTPCode(secret, clk.Now())
+	if err != nil {
+		t.Fatalf("TOTPCode: %v", err)
+	}
+	resp, enable2FA := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/auth/2fa/enable", csrf, map[string]any{
+		"password": "StrongPassword123!",
+		"secret":   secret,
+		"code":     codeNow,
+	})
+	if resp.StatusCode != http.StatusOK || enable2FA["ok"] != true {
+		t.Fatalf("2fa enable failed: %d %+v", resp.StatusCode, enable2FA)
+	}
+	rcRaw, _ := enable2FA["recovery_codes"].([]any)
+	if len(rcRaw) != 8 {
+		t.Fatalf("expected 8 recovery codes, got %d", len(rcRaw))
+	}
+	firstRecovery := asString(rcRaw[0])
+
+	// Re-enabling 2FA when already enabled MUST be rejected with 409 Conflict (prevent bypass of existing 2FA)
+	dupEnableResp, _ := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/auth/2fa/enable", csrf, map[string]any{
+		"password": "StrongPassword123!",
+		"secret":   secret,
+		"code":     codeNow,
+	})
+	if dupEnableResp.StatusCode != http.StatusConflict {
+		t.Fatalf("re-enabling already active 2FA status = %d, want 409", dupEnableResp.StatusCode)
+	}
+
+	// Logout and verify step-1 password login returns require_2fa without issuing session
+	_, _ = doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/auth/logout", csrf, map[string]any{})
+	jar2, _ := cookiejar.New(nil)
+	cli2 := &http.Client{Jar: jar2}
+	resp, step1 := doJSON(t, cli2, http.MethodPost, ts.URL+"/api/v1/auth/login", "", map[string]any{
+		"username": "admin",
+		"password": "StrongPassword123!",
+	})
+	if resp.StatusCode != http.StatusOK || step1["require_2fa"] != true {
+		t.Fatalf("expected require_2fa=true, got %d %+v", resp.StatusCode, step1)
+	}
+	if meResp, _ := doJSON(t, cli2, http.MethodGet, ts.URL+"/api/v1/auth/me", "", nil); meResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("require_2fa response must NOT establish session, got %d", meResp.StatusCode)
+	}
+
+	// Replaying the same TOTP code used at enable time MUST be blocked (RFC 6238 §5.2)
+	replayResp, _ := doJSON(t, cli2, http.MethodPost, ts.URL+"/api/v1/auth/login", "", map[string]any{
+		"username":  "admin",
+		"password":  "StrongPassword123!",
+		"totp_code": codeNow,
+	})
+	if replayResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("replaying already-used TOTP code status = %d, want 401", replayResp.StatusCode)
+	}
+
+	// Advance 30s to next TOTP step and complete login with fresh 6-digit TOTP code
+	clk.Advance(30 * time.Second)
+	codeNext, err := security.TOTPCode(secret, clk.Now())
+	if err != nil {
+		t.Fatalf("TOTPCode next: %v", err)
+	}
+	resp, step2 := doJSON(t, cli2, http.MethodPost, ts.URL+"/api/v1/auth/login", "", map[string]any{
+		"username":  "admin",
+		"password":  "StrongPassword123!",
+		"totp_code": codeNext,
+	})
+	if resp.StatusCode != http.StatusOK || step2["ok"] != true {
+		t.Fatalf("2FA TOTP login failed: %d %+v", resp.StatusCode, step2)
+	}
+	csrf2 := csrfCookieOf(cli2, ts.URL)
+	_, _ = doJSON(t, cli2, http.MethodPost, ts.URL+"/api/v1/auth/logout", csrf2, map[string]any{})
+
+	// Login with one-time recovery code (must succeed once, decrement remaining to 7, and fail on reuse)
+	jar3, _ := cookiejar.New(nil)
+	cli3 := &http.Client{Jar: jar3}
+	resp, rcLogin := doJSON(t, cli3, http.MethodPost, ts.URL+"/api/v1/auth/login", "", map[string]any{
+		"username":  "admin",
+		"password":  "StrongPassword123!",
+		"totp_code": strings.ToLower(strings.ReplaceAll(firstRecovery, "-", "")),
+	})
+	if resp.StatusCode != http.StatusOK || rcLogin["ok"] != true {
+		t.Fatalf("recovery code login failed: %d %+v", resp.StatusCode, rcLogin)
+	}
+	csrf3 := csrfCookieOf(cli3, ts.URL)
+	_, cfgOut := doJSON(t, cli3, http.MethodGet, ts.URL+"/api/v1/settings", "", nil)
+	if int(cfgOut["totp_recovery_remaining"].(float64)) != 7 || cfgOut["privacy_mask"] != true {
+		t.Fatalf("expected 7 remaining recovery codes & privacy_mask=true, got %+v", cfgOut)
+	}
+
+	// Reusing the same recovery code must fail with 401
+	badReuseCli := &http.Client{}
+	reuseResp, _ := doJSON(t, badReuseCli, http.MethodPost, ts.URL+"/api/v1/auth/login", "", map[string]any{
+		"username":  "admin",
+		"password":  "StrongPassword123!",
+		"totp_code": firstRecovery,
+	})
+	if reuseResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("consumed recovery code reuse status = %d, want 401", reuseResp.StatusCode)
+	}
+
+	// Disable 2FA with fresh 30s step TOTP code
+	clk.Advance(30 * time.Second)
+	codeDisable, err := security.TOTPCode(secret, clk.Now())
+	if err != nil {
+		t.Fatalf("TOTPCode disable: %v", err)
+	}
+	resp, disOut := doJSON(t, cli3, http.MethodPost, ts.URL+"/api/v1/auth/2fa/disable", csrf3, map[string]any{
+		"password": "StrongPassword123!",
+		"code":     codeDisable,
+	})
+	if resp.StatusCode != http.StatusOK || disOut["ok"] != true {
+		t.Fatalf("disable 2FA failed: %d %+v", resp.StatusCode, disOut)
+	}
+
+	// 4. 3 consecutive failed logins emit security event
+	clk.Advance(10 * time.Minute) // fresh rate-limit window
+	for range 3 {
+		r, _ := doJSON(t, badReuseCli, http.MethodPost, ts.URL+"/api/v1/auth/login", "", map[string]any{
+			"username": "admin",
+			"password": "WrongPassword999!",
+		})
+		if r.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("wrong password status = %d", r.StatusCode)
+		}
+	}
+	evsAfterFail, _ := st.ListEvents(20, "", "", 0)
+	foundFailAlert := false
+	for _, ev := range evsAfterFail {
+		if strings.Contains(ev.Title, "登录异常警告") {
+			foundFailAlert = true
+		}
+	}
+	if !foundFailAlert {
+		t.Fatalf("expected 登录异常警告 security event after 3 failed logins")
+	}
+
+	// 5. EIP Preview + Enqueue + 409 Conflict Guard + Backup Preview/Restore
+	resp, srvOut := doJSON(t, cli3, http.MethodPost, ts.URL+"/api/v1/servers", csrf3, map[string]any{
+		"label":             "HK-EIP-01",
+		"access_key_id":     "LTAI5tEipKey0001",
+		"access_key_secret": "SecretEipKey0001",
+		"region_id":         "cn-hongkong",
+		"instance_id":       "i-hkeip0001",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("create server failed: %d %+v", resp.StatusCode, srvOut)
+	}
+	sid := int64(srvOut["id"].(float64))
+	_, srvListOut := doJSON(t, cli3, http.MethodGet, ts.URL+"/api/v1/servers", "", nil)
+	srvItems, _ := srvListOut["items"].([]any)
+	if len(srvItems) != 1 || asString(srvItems[0].(map[string]any)["access_key_id_masked"]) != "LTAI******0001" {
+		t.Fatalf("expected access_key_id_masked in GET /api/v1/servers: %+v", srvListOut)
+	}
+
+	// Refresh so server gets mock Running status & PublicIP
+	_, _ = doJSON(t, cli3, http.MethodPost, ts.URL+"/api/v1/servers/"+strconv.FormatInt(sid, 10)+"/refresh", csrf3, nil)
+
+	// Saving Bark URL with embedded credentials MUST be rejected with 400
+	badBarkResp, _ := doJSON(t, cli3, http.MethodPost, ts.URL+"/api/v1/settings", csrf3, map[string]any{
+		"bark": map[string]any{
+			"url": "https://user:secretpass@bark.example.com",
+		},
+	})
+	if badBarkResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bark URL with inline creds status = %d, want 400", badBarkResp.StatusCode)
+	}
+
+	// Exporting backup without current_password MUST be rejected with 401
+	noPwExpResp, _ := doJSON(t, cli3, http.MethodPost, ts.URL+"/api/v1/backup/export", csrf3, map[string]any{
+		"passphrase": "CrossBackupPass88!",
+	})
+	if noPwExpResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("backup export without current_password status = %d, want 401", noPwExpResp.StatusCode)
+	}
+
+	// Export logical backup (.cdtbackup.json), preview it, and restore it
+	expResp, expOut := doJSON(t, cli3, http.MethodPost, ts.URL+"/api/v1/backup/export", csrf3, map[string]any{
+		"current_password": "StrongPassword123!",
+		"passphrase":       "CrossBackupPass88!",
+	})
+	if expResp.StatusCode != http.StatusOK || !strings.HasSuffix(asString(expOut["filename"]), ".cdtbackup.json") {
+		t.Fatalf("logical backup export failed: %d %+v", expResp.StatusCode, expOut)
+	}
+	prevResp, prevOut := doJSON(t, cli3, http.MethodPost, ts.URL+"/api/v1/backup/preview", csrf3, map[string]any{
+		"backup":     expOut["backup"],
+		"passphrase": "CrossBackupPass88!",
+	})
+	if prevResp.StatusCode != http.StatusOK || prevOut["ok"] != true {
+		t.Fatalf("backup preview failed: %d %+v", prevResp.StatusCode, prevOut)
+	}
+	resResp, resOut := doJSON(t, cli3, http.MethodPost, ts.URL+"/api/v1/backup/restore", csrf3, map[string]any{
+		"backup":     expOut["backup"],
+		"passphrase": "CrossBackupPass88!",
+	})
+	if resResp.StatusCode != http.StatusOK || resOut["ok"] != true {
+		t.Fatalf("backup restore failed: %d %+v", resResp.StatusCode, resOut)
+	}
+	// Refresh restored server so PublicIP & Running status are live
+	_, _ = doJSON(t, cli3, http.MethodPost, ts.URL+"/api/v1/servers/"+strconv.FormatInt(sid, 10)+"/refresh", csrf3, nil)
+
+	// EIP Preview
+	eipPrevResp, eipPrev := doJSON(t, cli3, http.MethodGet, ts.URL+"/api/v1/servers/"+strconv.FormatInt(sid, 10)+"/replace-eip/preview", "", nil)
+	if eipPrevResp.StatusCode != http.StatusOK || asString(eipPrev["problem"]) != "" || asString(eipPrev["confirmation"]) == "" {
+		t.Fatalf("replace-eip preview failed: %d %+v", eipPrevResp.StatusCode, eipPrev)
+	}
+
+	// Enqueue EIP replacement (returns 202 Accepted)
+	enqResp, enqOut := doJSON(t, cli3, http.MethodPost, ts.URL+"/api/v1/servers/"+strconv.FormatInt(sid, 10)+"/replace-eip", csrf3, map[string]any{
+		"request_id":   "0123456789abcdef0123456789abcdef",
+		"expected_ip":  eipPrev["old_ip"],
+		"confirmation": eipPrev["confirmation"],
+		"keep_old":     true,
+	})
+	if enqResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("enqueue replace-eip status = %d, want 202 (%+v)", enqResp.StatusCode, enqOut)
+	}
+
+	// Manual stop, server delete, and backup restore while EIP job is pending MUST return 409 Conflict!
+	conflictResp, _ := doJSON(t, cli3, http.MethodPost, ts.URL+"/api/v1/servers/"+strconv.FormatInt(sid, 10)+"/actions/stop", csrf3, map[string]any{})
+	if conflictResp.StatusCode != http.StatusConflict {
+		t.Fatalf("manual stop during pending EIP status = %d, want 409", conflictResp.StatusCode)
+	}
+	delConflictResp, _ := doJSON(t, cli3, http.MethodDelete, ts.URL+"/api/v1/servers/"+strconv.FormatInt(sid, 10), csrf3, nil)
+	if delConflictResp.StatusCode != http.StatusConflict {
+		t.Fatalf("delete server during pending EIP status = %d, want 409", delConflictResp.StatusCode)
+	}
+	resConflictResp, _ := doJSON(t, cli3, http.MethodPost, ts.URL+"/api/v1/backup/restore", csrf3, map[string]any{
+		"backup":     expOut["backup"],
+		"passphrase": "CrossBackupPass88!",
+	})
+	if resConflictResp.StatusCode != http.StatusConflict {
+		t.Fatalf("backup restore during pending EIP status = %d, want 409", resConflictResp.StatusCode)
+	}
+}

@@ -2,11 +2,13 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ceozero/cdt-management-go/internal/security"
@@ -134,6 +136,110 @@ func (s *Store) InitializeAdmin(username, pwHash string) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// VerifyAndConsume2FA atomically validates either a 6-digit TOTP code (blocking replay within the same
+// or earlier 30-second time step per RFC 6238 §5.2) or consumes a single-use recovery code inside one
+// SQLite write transaction. Any database error is returned so callers fail closed.
+func (s *Store) VerifyAndConsume2FA(code string, at time.Time) (usedRecovery bool, ok bool, err error) {
+	tx, err := s.writeDB.Begin()
+	if err != nil {
+		return false, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	readVal := func(key string) (string, error) {
+		var raw string
+		qErr := tx.QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&raw)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return "", nil
+		}
+		if qErr != nil {
+			return "", qErr
+		}
+		if SensitiveSettingKeys[key] && raw != "" {
+			// Support legacy unencrypted JSON array on upgrade cleanly while decrypting v1: values
+			if strings.HasPrefix(raw, "v1:") {
+				return s.keyring.Decrypt(raw)
+			}
+			if key == "totp_recovery_codes" && strings.HasPrefix(strings.TrimSpace(raw), "[") {
+				return raw, nil
+			}
+			return s.keyring.Decrypt(raw)
+		}
+		return raw, nil
+	}
+
+	enabled, err := readVal("totp_enabled")
+	if err != nil {
+		return false, false, err
+	}
+	if enabled != "1" {
+		return false, true, nil
+	}
+
+	secret, err := readVal("totp_secret")
+	if err != nil {
+		return false, false, err
+	}
+	lastStepRaw, err := readVal("totp_last_step")
+	if err != nil {
+		return false, false, err
+	}
+	lastStep := int64(-1)
+	if strings.TrimSpace(lastStepRaw) != "" {
+		if parsed, pErr := strconv.ParseInt(strings.TrimSpace(lastStepRaw), 10, 64); pErr == nil {
+			lastStep = parsed
+		}
+	}
+
+	if step, matched := security.VerifyTOTPStep(secret, code, 1, at); matched {
+		if step <= lastStep {
+			return false, false, nil
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO settings(key, value) VALUES('totp_last_step', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+			strconv.FormatInt(step, 10),
+		); err != nil {
+			return false, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return false, false, err
+		}
+		return false, true, nil
+	}
+
+	rcRaw, err := readVal("totp_recovery_codes")
+	if err != nil {
+		return false, false, err
+	}
+	var hashes []string
+	if strings.TrimSpace(rcRaw) != "" {
+		_ = json.Unmarshal([]byte(strings.TrimSpace(rcRaw)), &hashes)
+	}
+	matched, remaining := security.ConsumeRecoveryCode(code, hashes)
+	if !matched {
+		return false, false, nil
+	}
+	remBytes, err := json.Marshal(remaining)
+	if err != nil {
+		return false, false, err
+	}
+	encRem, err := s.keyring.Encrypt(string(remBytes))
+	if err != nil {
+		return false, false, err
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO settings(key, value) VALUES('totp_recovery_codes', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+		encRem,
+	); err != nil {
+		return false, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, false, err
+	}
+	s.EmitChange("settings")
+	return true, true, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -290,6 +396,7 @@ func (s *Store) scanServer(scanner interface{ Scan(...any) error }, decryptSecre
 	}
 
 	srv.SecretConfigured = rawSecret != ""
+	srv.AccessKeyIDMasked = security.Mask(srv.AccessKeyID)
 	if decryptSecret {
 		if rawSecret != "" {
 			dec, decErr := s.keyring.Decrypt(rawSecret)
@@ -301,12 +408,15 @@ func (s *Store) scanServer(scanner interface{ Scan(...any) error }, decryptSecre
 				return Server{}, Validationf("%s 的 AccessKey Secret 解密失败，通常是 master.key 被替换或丢失，请重新填写一遍 Secret", label)
 			}
 			srv.AccessKeySecret = dec
+			srv.AccessKeyMasked = srv.AccessKeyIDMasked
+		} else {
+			srv.AccessKeyMasked = srv.AccessKeyIDMasked
 		}
 	} else {
 		if rawSecret == "" {
-			srv.AccessKeyMasked = security.Mask(srv.AccessKeyID)
+			srv.AccessKeyMasked = srv.AccessKeyIDMasked
 		} else if _, decErr := s.keyring.Decrypt(rawSecret); decErr == nil {
-			srv.AccessKeyMasked = security.Mask(srv.AccessKeyID)
+			srv.AccessKeyMasked = srv.AccessKeyIDMasked
 		} else {
 			srv.AccessKeyMasked = "⚠️ 解密失败"
 			srv.SecretConfigured = false
@@ -624,6 +734,14 @@ func (s *Store) DeleteServer(id int64) error {
 	if err := tx.QueryRow(`SELECT 1 FROM balance_members WHERE server_id=? LIMIT 1`, id).Scan(&used); err == nil {
 		return Validationf("该服务器仍在某个流量均衡组里，请先移出")
 	}
+	if err := tx.QueryRow(
+		`SELECT 1 FROM eip_replacements e
+		 JOIN servers orig ON orig.id = e.server_id
+		 JOIN servers s ON s.instance_id = orig.instance_id AND s.region_id = orig.region_id
+		 WHERE s.id = ? AND e.stage <> 'finished' LIMIT 1`, id,
+	).Scan(&used); err == nil {
+		return Validationf("此实例正在更换 IP 或清理 IP，请等待完成后再删除")
+	}
 
 	now := s.clk.Unix()
 	// Close any running events bound to this server before ON DELETE CASCADE removes keepalives
@@ -632,6 +750,7 @@ func (s *Store) DeleteServer(id int64) error {
 		 WHERE server_id=? AND status='running'`,
 		now, id,
 	)
+	_, _ = tx.Exec(`DELETE FROM eip_replacements WHERE server_id=? AND stage='finished'`, id)
 
 	// Foreign keys ON DELETE CASCADE automatically remove keepalives & traffic_samples
 	if _, err := tx.Exec(`DELETE FROM servers WHERE id=?`, id); err != nil {

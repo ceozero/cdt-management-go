@@ -330,9 +330,12 @@ func (c *Coordinator) ReconcileBalanceAll(cfg map[string]string) {
 		if !g.Enabled {
 			continue
 		}
-		c.balanceMu.Lock()
+		bm := c.balanceGroupMutex(g.ID)
+		if !bm.TryLock() {
+			continue
+		}
 		c.reconcileOneBalance(g, cfg, now, false)
-		c.balanceMu.Unlock()
+		bm.Unlock()
 	}
 }
 
@@ -345,22 +348,25 @@ func (c *Coordinator) ReconcileBalanceAwaiting() {
 	now := c.Clk.UnixFloat()
 
 	for _, gid := range ids {
-		c.balanceMu.Lock()
+		bm := c.balanceGroupMutex(gid)
+		if !bm.TryLock() {
+			continue
+		}
 		g, _ := c.Store.GetBalanceGroup(gid)
 		if g == nil {
-			c.balanceMu.Unlock()
+			bm.Unlock()
 			continue
 		}
 		if !g.Enabled {
 			c.balanceSettleAbandon(gid, "均衡组已停用，停止等待成员到位")
-			c.balanceMu.Unlock()
+			bm.Unlock()
 			continue
 		}
 		st, _ := c.Store.GetBalanceState(gid)
 		if st != nil && (st.Phase == "starting" || st.Phase == "switching" || st.Phase == "settling") {
 			c.reconcileOneBalance(*g, cfg, now, true)
 		}
-		c.balanceMu.Unlock()
+		bm.Unlock()
 	}
 }
 
@@ -394,6 +400,12 @@ func (c *Coordinator) loadEnabledBalanceRows(g store.BalanceGroup) []balanceRow 
 
 func (c *Coordinator) reconcileOneBalance(g store.BalanceGroup, cfg map[string]string, now float64, fast bool) map[string]any {
 	gid := g.ID
+	blocked := c.Store.ListEIPPendingServerIDs(true)
+	for _, m := range g.Members {
+		if blocked[m.ServerID] {
+			return map[string]any{"group": gid, "skipped": "正在更换 IP"}
+		}
+	}
 	rows := c.loadEnabledBalanceRows(g)
 	if len(rows) < 2 {
 		return map[string]any{"group": gid, "state": "idle"}
@@ -1580,9 +1592,20 @@ func (c *Coordinator) ManualSwitchBalance(groupID int64, cfg map[string]string, 
 		return nil, store.Validationf("均衡组不存在")
 	}
 
+	var memberIDs []int64
+	for _, m := range g.Members {
+		memberIDs = append(memberIDs, m.ServerID)
+	}
+	if c.EIPGroupPending(memberIDs, nil) {
+		return nil, store.Validationf("组内成员正在更换 IP，请等待完成后再操作")
+	}
+
 	now := c.Clk.UnixFloat()
-	c.balanceMu.Lock()
-	defer c.balanceMu.Unlock()
+	bm := c.balanceGroupMutex(groupID)
+	if !bm.LockTimeout(GroupLockTimeout) {
+		return nil, store.Validationf("均衡组正在处理中，请稍后再试")
+	}
+	defer bm.Unlock()
 
 	st, _ := c.Store.GetBalanceState(groupID)
 	if st == nil {
@@ -1681,8 +1704,11 @@ func (c *Coordinator) BootstrapBalanceGroup(groupID int64, cfg map[string]string
 }
 
 func (c *Coordinator) DissolveBalanceGroup(groupID int64) (map[string]any, error) {
-	c.balanceMu.Lock()
-	defer c.balanceMu.Unlock()
+	bm := c.balanceGroupMutex(groupID)
+	if !bm.LockTimeout(GroupLockTimeout) {
+		return nil, store.Validationf("均衡组正在处理中，请稍后再试")
+	}
+	defer bm.Unlock()
 
 	g, err := c.Store.GetBalanceGroup(groupID)
 	if err != nil {

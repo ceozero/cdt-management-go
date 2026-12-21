@@ -683,6 +683,7 @@ func (c *Coordinator) ReconcileDNS(cfg map[string]string, force bool) []map[stri
 	}
 	c.SyncDNSRegistry(cfg)
 	servers := c.serverMap()
+	blocked := c.Store.ListEIPPendingServerIDs(true)
 	nowTS := c.Clk.UnixFloat()
 	rows, err := c.Store.ListDNSRecords()
 	if err != nil {
@@ -691,7 +692,7 @@ func (c *Coordinator) ReconcileDNS(cfg map[string]string, force bool) []map[stri
 
 	results := make([]map[string]any, 0)
 	for _, row := range rows {
-		if row.TargetKind == "" {
+		if row.TargetKind == "" || c.EIPTargetPending(row.TargetKind, row.TargetID, blocked) {
 			continue
 		}
 		target := c.DNSTargetInfo(row.TargetKind, row.TargetID, servers, nowTS)

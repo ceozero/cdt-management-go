@@ -231,7 +231,8 @@ func (c *Coordinator) evaluateBillingSafeguards(srv store.Server, cfg map[string
 	costFlag := fmt.Sprintf("cost_breaker:%d:%s", srv.ID, cycle)
 	if costPtr != nil && limit > 0 && *costPtr >= limit {
 		grouped := c.GroupedServerIDs()
-		if !grouped[srv.ID] && !c.Store.GetFlag(costFlag) {
+		eipPending := c.Store.ListEIPPendingServerIDs(true)
+		if !grouped[srv.ID] && !eipPending[srv.ID] && !c.Store.GetFlag(costFlag) {
 			c.Store.SetFlag(costFlag)
 			// Refresh latest status & stop if needed
 			fullSrv, _ := c.Store.GetServer(srv.ID, true)

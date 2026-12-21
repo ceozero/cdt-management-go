@@ -347,6 +347,17 @@ func (k *Keyring) sign(payload []byte) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
 }
 
+// HMACSHA256Hex computes hex(HMAC_SHA256(masterKey, payload)) for tamper-evident confirmation tokens.
+func (k *Keyring) HMACSHA256Hex(payload []byte) (string, error) {
+	key, err := k.MasterKey()
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write(payload)
+	return hex.EncodeToString(mac.Sum(nil)), nil
+}
+
 // IssueSession creates a stateless HMAC-SHA256 signed session token with a unique per-session jti nonce.
 func (k *Keyring) IssueSession(username string, epoch int64, nowUnix int64, ttlSec int64) (string, error) {
 	jti := make([]byte, 12)

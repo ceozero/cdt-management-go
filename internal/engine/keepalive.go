@@ -62,9 +62,10 @@ func (c *Coordinator) ReconcileKeepalives(cfg map[string]string, now time.Time, 
 		tzName = "Asia/Shanghai"
 	}
 
+	blocked := c.Store.ListEIPPendingServerIDs(true)
 	var results []map[string]any
 	for _, item := range items {
-		if !item.Enabled {
+		if !item.Enabled || blocked[item.ServerID] {
 			continue
 		}
 		sid := item.ServerID
@@ -183,10 +184,11 @@ func (c *Coordinator) ReconcileIdleLimits(cfg map[string]string, grouped map[int
 		tzName = "Asia/Shanghai"
 	}
 
+	blocked := c.Store.ListEIPPendingServerIDs(true)
 	var targets []store.Server
 	for i := range servers {
 		srv := servers[i]
-		if grouped[srv.ID] || keepaliveIDs[srv.ID] {
+		if grouped[srv.ID] || keepaliveIDs[srv.ID] || blocked[srv.ID] {
 			continue
 		}
 		targets = append(targets, srv)

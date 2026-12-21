@@ -1,25 +1,28 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  ArchiveRestore,
   BellRing,
   Cloud,
   Download,
+  FileKey2,
   Github,
   Globe2,
   Info,
   KeyRound,
+  Link2,
   LoaderCircle,
   Palette,
   Save,
   Send,
   ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
   TriangleAlert,
-  Upload,
   UserRound,
 } from 'lucide-react'
 import { SLOW_TIMEOUT_MS, fetchLatestRelease, post, type LatestVersionInfo } from '../api'
+import { useMask } from '../privacy'
 import type { Settings } from '../types'
+import SecurityBackupPanel from './SecurityBackupPanel'
 import { Segmented, Switch } from './ui'
 
 type Props = {
@@ -29,8 +32,11 @@ type Props = {
   onDirtyChange?: (dirty: boolean) => void
 }
 
-type Tab = 'general' | 'ddns' | 'notify' | 'backup' | 'about'
+type Tab = 'general' | 'ddns' | 'notify' | 'security' | 'backup' | 'about'
 type NotifyTab = 'channel' | 'category'
+type SettingsDraft = Settings & {
+  bark: NonNullable<Settings['bark']> & { device_key?: string; basic_password?: string }
+}
 
 const TIMEZONES = [
   'Asia/Shanghai',
@@ -45,13 +51,27 @@ const TABS: { key: Tab; label: string; icon: typeof SlidersHorizontal }[] = [
   { key: 'general', label: '常规设置', icon: SlidersHorizontal },
   { key: 'ddns', label: 'DDNS', icon: Cloud },
   { key: 'notify', label: '通知', icon: BellRing },
-  { key: 'backup', label: '备份恢复', icon: ArchiveRestore },
+  { key: 'security', label: '安全', icon: ShieldCheck },
+  { key: 'backup', label: '备份恢复', icon: FileKey2 },
   { key: 'about', label: '关于', icon: Info },
 ]
 
 /** 把接口拿到的设置整理成可编辑草稿：兼容老版本字段与空值 */
-function makeDraft(settings: Settings): Settings {
-  const draft = structuredClone(settings)
+function makeDraft(settings: Settings): SettingsDraft {
+  const draft = structuredClone(settings) as SettingsDraft
+  draft.bark ??= {
+    enabled: false,
+    url: '',
+    device_key_configured: false,
+    group: '',
+    sound: '',
+    basic_username: '',
+    basic_password_configured: false,
+  }
+  draft.bark.device_key = ''
+  draft.bark.basic_password = ''
+  draft.public_url ??= ''
+  if (typeof draft.notify_on_login !== 'boolean') draft.notify_on_login = true
   // 老版本的响应里只有单条 record，补成数组，后面全按数组处理
   if (!Array.isArray(draft.ddns.records)) draft.ddns.records = []
   if (draft.ddns.records.length === 0 && draft.ddns.record) {
@@ -92,6 +112,7 @@ function fingerprint(value: unknown): string {
 }
 
 export default function SettingsView({ settings, onSaved, onDirtyChange }: Props) {
+  const mask = useMask()
   const [tab, setTab] = useState<Tab>('general')
   const [notifyTab, setNotifyTab] = useState<NotifyTab>('channel')
   const [form, setForm] = useState(() => makeDraft(settings))
@@ -132,7 +153,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
     )
   }, [form, newUsername, newPassword])
 
-  function patch(updater: (draft: Settings) => void) {
+  function patch(updater: (draft: SettingsDraft) => void) {
     setForm((current) => {
       const draft = structuredClone(current)
       updater(draft)
@@ -143,8 +164,6 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
   async function save() {
     setError('')
     setBusy(true)
-    // 外观（主题 / 皮肤）变了就要整页刷新：皮肤是整份前端 bundle + favicon，
-    // 主题防闪脚本也只在页面加载时跑一次，光改 state 看不到新标签图标
     const oldTheme = settings.theme
     const oldSkin = settings.skin
     try {
@@ -152,6 +171,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
         theme: form.theme,
         skin: form.skin,
         timezone: form.timezone,
+        public_url: form.public_url ?? '',
         traffic_threshold_pct: Number(form.traffic_threshold_pct),
         reconcile_interval: Number(form.reconcile_interval),
         reconcile_offset: Number(form.reconcile_offset),
@@ -168,6 +188,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
         notify_on_limit_stop: form.notify_on_limit_stop,
         notify_on_error: form.notify_on_error,
         notify_on_keepalive: form.notify_on_keepalive,
+        notify_on_login: Boolean(form.notify_on_login),
         notify_on_spike: Boolean(form.notify_on_spike),
         notify_on_billing_alert: Boolean(form.notify_on_billing_alert),
         preempt_advance_switch: Boolean(form.preempt_advance_switch),
@@ -207,6 +228,15 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
           method: form.webhook.method,
           headers: (form.webhook as unknown as { headers?: string }).headers || '',
           body: form.webhook.body,
+        },
+        bark: {
+          enabled: form.bark.enabled,
+          url: form.bark.url,
+          device_key: form.bark.device_key,
+          group: form.bark.group,
+          sound: form.bark.sound,
+          basic_username: form.bark.basic_username,
+          basic_password: form.bark.basic_password,
         },
         new_username: newUsername || undefined,
         new_password: newPassword || undefined,
@@ -282,7 +312,11 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                 role="tab"
                 aria-selected={tab === item.key}
                 className={tab === item.key ? 'on' : ''}
-                onClick={() => setTab(item.key)}
+                onClick={() => {
+                  setTab(item.key)
+                  setTestResult('')
+                  setError('')
+                }}
               >
                 <Icon size={14} />
                 {item.label}
@@ -295,45 +329,6 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
           <div className="settings-body">
             {tab === 'general' && (
               <>
-                <div className="section-head">
-                  <h2>
-                    <KeyRound size={14} /> 账号
-                  </h2>
-                  <span className="section-sub">登录面板用的账号与密码</span>
-                </div>
-                <div className="account-card">
-                  <div className="grid-2">
-                    <div className="field">
-                      <label htmlFor="newuser">
-                        <UserRound size={12} /> 用户名
-                      </label>
-                      <input
-                        id="newuser"
-                        className="input"
-                        value={newUsername}
-                        onChange={(event) => setNewUsername(event.target.value)}
-                        placeholder="至少 3 个字符"
-                        autoComplete="username"
-                      />
-                    </div>
-                    <div className="field">
-                      <label htmlFor="newpw">登录密码</label>
-                      <input
-                        id="newpw"
-                        className="input"
-                        type="password"
-                        value={newPassword}
-                        onChange={(event) => setNewPassword(event.target.value)}
-                        placeholder="留空表示不修改，至少 10 个字符"
-                        autoComplete="new-password"
-                      />
-                    </div>
-                  </div>
-                  <div className="hint">
-                    改用户名或密码后，其它已登录的浏览器会立即退出，需要重新登录。
-                  </div>
-                </div>
-
                 <div className="section-head">
                   <h2>
                     <SlidersHorizontal size={14} /> 运行参数
@@ -391,6 +386,23 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                     <div className="hint">排班、日报、事件时间都按这个时区显示。</div>
                   </div>
                   <div className="field">
+                    <label htmlFor="publicUrl">
+                      <Link2 size={12} /> 对外访问地址
+                    </label>
+                    <input
+                      id="publicUrl"
+                      className="input"
+                      value={form.public_url ?? ''}
+                      onChange={(event) =>
+                        patch((draft) => (draft.public_url = event.target.value))
+                      }
+                      placeholder="https://cdt.example.com"
+                    />
+                    <div className="hint">
+                      面板挂在反向代理子路径时建议填写完整外部根地址，留空则按当前访问地址自动推断。
+                    </div>
+                  </div>
+                  <div className="field">
                     <label htmlFor="billingInterval">费用查询间隔（秒）</label>
                     <input
                       id="billingInterval"
@@ -405,23 +417,22 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                     />
                     <div className="hint">账单 / 余额是慢数据，默认 600（10 分钟）。</div>
                   </div>
-                </div>
-
-                <div className="field">
-                  <label htmlFor="pct">新建实例默认阈值（% 配额）</label>
-                  <input
-                    id="pct"
-                    className="input"
-                    type="number"
-                    min={50}
-                    max={100}
-                    value={form.traffic_threshold_pct}
-                    onChange={(event) =>
-                      patch((draft) => (draft.traffic_threshold_pct = event.target.value))
-                    }
-                  />
-                  <div className="hint">
-                    每台实例的绝对阈值在「实例管理」里单独配置；这里只是新增时的预填值。
+                  <div className="field">
+                    <label htmlFor="pct">新建实例默认阈值（% 配额）</label>
+                    <input
+                      id="pct"
+                      className="input"
+                      type="number"
+                      min={50}
+                      max={100}
+                      value={form.traffic_threshold_pct}
+                      onChange={(event) =>
+                        patch((draft) => (draft.traffic_threshold_pct = event.target.value))
+                      }
+                    />
+                    <div className="hint">
+                      每台实例的阈值在「实例管理」里单独配置，这里只是新增时的预填值。
+                    </div>
                   </div>
                 </div>
 
@@ -663,7 +674,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                     {form.ddns.records.length > 0 && (
                       <div style={{ marginTop: 6, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                         {form.ddns.records.map((name) => (
-                          <code key={name}>{name}</code>
+                          <code key={name}>{mask.domain(name)}</code>
                         ))}
                       </div>
                     )}
@@ -707,7 +718,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                   </button>
                   {form.ddns.last_status && (
                     <span style={{ fontSize: 12, color: 'var(--muted)' }}>
-                      上次：{form.ddns.last_status} · {form.ddns.last_ip || '—'}
+                      上次：{form.ddns.last_status} · {form.ddns.last_ip ? mask.ip(form.ddns.last_ip) : '—'}
                     </span>
                   )}
                 </div>
@@ -973,6 +984,98 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                       )}
                       发送测试
                     </button>
+                    <hr style={{ border: 0, borderTop: '1px solid var(--line)', margin: '6px 0' }} />
+
+                    <div className="section-head" style={{ marginBottom: 2 }}>
+                      <h2>Bark</h2>
+                    </div>
+                    <Switch
+                      label="启用 Bark"
+                      checked={form.bark.enabled}
+                      onChange={(value) => patch((draft) => (draft.bark.enabled = value))}
+                    />
+                    <div className="grid-2">
+                      <div className="field">
+                        <label htmlFor="bark-url">Bark 服务器地址</label>
+                        <input
+                          id="bark-url"
+                          className="input"
+                          value={form.bark.url}
+                          onChange={(event) => patch((draft) => (draft.bark.url = event.target.value))}
+                          placeholder="https://api.day.app"
+                        />
+                        <div className="hint">留空使用官方服务器，自建服务请填写服务器地址。</div>
+                      </div>
+                      <div className="field">
+                        <label htmlFor="bark-device-key">设备密钥</label>
+                        <input
+                          id="bark-device-key"
+                          type="password"
+                          autoComplete="new-password"
+                          className="input"
+                          value={form.bark.device_key ?? ''}
+                          onChange={(event) => patch((draft) => (draft.bark.device_key = event.target.value))}
+                          placeholder={
+                            form.bark.device_key_configured ? '已保存，留空沿用' : '从 Bark App 复制设备密钥'
+                          }
+                        />
+                      </div>
+                    </div>
+                    <div className="grid-2">
+                      <div className="field">
+                        <label htmlFor="bark-group">通知分组（可选）</label>
+                        <input
+                          id="bark-group"
+                          className="input"
+                          value={form.bark.group}
+                          onChange={(event) => patch((draft) => (draft.bark.group = event.target.value))}
+                        />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="bark-sound">铃声（可选）</label>
+                        <input
+                          id="bark-sound"
+                          className="input"
+                          value={form.bark.sound}
+                          onChange={(event) => patch((draft) => (draft.bark.sound = event.target.value))}
+                          placeholder="Bark 铃声名称"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid-2">
+                      <div className="field">
+                        <label htmlFor="bark-basic-username">Basic 认证账号（可选）</label>
+                        <input
+                          id="bark-basic-username"
+                          className="input"
+                          value={form.bark.basic_username}
+                          onChange={(event) =>
+                            patch((draft) => (draft.bark.basic_username = event.target.value))
+                          }
+                          placeholder="留空关闭 Basic 认证"
+                        />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="bark-basic-password">Basic 认证密码（可选）</label>
+                        <input
+                          id="bark-basic-password"
+                          type="password"
+                          autoComplete="new-password"
+                          className="input"
+                          value={form.bark.basic_password ?? ''}
+                          onChange={(event) =>
+                            patch((draft) => (draft.bark.basic_password = event.target.value))
+                          }
+                          placeholder={
+                            form.bark.basic_password_configured ? '已保存，留空沿用' : '启用 Basic 认证时填写'
+                          }
+                        />
+                      </div>
+                    </div>
+                    <button className="btn" onClick={() => test('bark')} disabled={testing !== ''}>
+                      {testing === 'bark' ? <LoaderCircle size={14} className="spin" /> : <Send size={14} />}
+                      发送测试
+                    </button>
                   </>
                 )}
 
@@ -1068,7 +1171,68 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
               </>
             )}
 
-            {tab === 'backup' && <BackupPanel onRestored={onSaved} />}
+            {tab === 'security' && (
+              <>
+                <div className="section-head">
+                  <h2>
+                    <KeyRound size={14} /> 账号
+                  </h2>
+                  <span className="section-sub">登录面板用的账号与密码</span>
+                </div>
+                <div className="grid-2">
+                  <div className="field">
+                    <label htmlFor="newuser">
+                      <UserRound size={12} /> 用户名
+                    </label>
+                    <input
+                      id="newuser"
+                      className="input"
+                      value={newUsername}
+                      onChange={(event) => setNewUsername(event.target.value)}
+                      placeholder="至少 3 个字符"
+                      autoComplete="username"
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="newpw">登录密码</label>
+                    <input
+                      id="newpw"
+                      className="input"
+                      type="password"
+                      value={newPassword}
+                      onChange={(event) => setNewPassword(event.target.value)}
+                      placeholder="留空表示不修改，至少 10 个字符"
+                      autoComplete="new-password"
+                    />
+                  </div>
+                </div>
+                <div className="hint account-hint">
+                  改用户名或密码后，其它已登录的浏览器会立即退出，需要重新登录。
+                </div>
+              </>
+            )}
+
+            {(tab === 'security' || tab === 'backup') && (
+              <SecurityBackupPanel
+                section={tab}
+                settings={settings}
+                notifyOnLogin={form.notify_on_login ?? true}
+                onToggleNotifyLogin={(next) => {
+                  patch((draft) => {
+                    draft.notify_on_login = next
+                  })
+                }}
+                onChanged={() => onSaved('安全与备份配置已更新')}
+                onNotify={(text, tone) => {
+                  if (tone === 'err') {
+                    setError(text)
+                  } else {
+                    setError('')
+                    setTestResult(`✅ ${text}`)
+                  }
+                }}
+              />
+            )}
 
             {tab === 'about' && <AboutPanel repo={form.repo ?? ''} version={form.version ?? ''} />}
 
@@ -1105,214 +1269,6 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
         </div>
       </div>
     </>
-  )
-}
-
-function base64ToUint8Array(b64: string): Uint8Array {
-  const bin = window.atob(b64)
-  const out = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i += 1) {
-    out[i] = bin.charCodeAt(i)
-  }
-  return out
-}
-
-function arrayBufferToBase64(buf: ArrayBuffer): string {
-  const bytes = new Uint8Array(buf)
-  let binary = ''
-  const chunk = 0x8000
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk))
-  }
-  return window.btoa(binary)
-}
-
-function BackupPanel({ onRestored }: { onRestored: (message: string) => void }) {
-  const [currentPassword, setCurrentPassword] = useState('')
-  const [exportPassphrase, setExportPassphrase] = useState('')
-  const [exporting, setExporting] = useState(false)
-
-  const [backupFile, setBackupFile] = useState<File | null>(null)
-  const [importPassphrase, setImportPassphrase] = useState('')
-  const [importing, setImporting] = useState(false)
-
-  const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null)
-
-  async function doExport() {
-    setNotice(null)
-    if (!currentPassword) {
-      setNotice({ ok: false, text: '请输入当前管理员登录密码以确认身份' })
-      return
-    }
-    if (exportPassphrase.length < 8) {
-      setNotice({ ok: false, text: '备份加密口令至少需要 8 个字符' })
-      return
-    }
-    setExporting(true)
-    try {
-      const res = await post<{ filename: string; data_b64: string }>(
-        '/api/v1/backup/export',
-        {
-          current_password: currentPassword,
-          passphrase: exportPassphrase,
-        },
-        SLOW_TIMEOUT_MS,
-      )
-      const bytes = base64ToUint8Array(res.data_b64)
-      const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' })
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = res.filename || 'cdt-backup.cdtbackup'
-      document.body.appendChild(link)
-      link.click()
-      link.remove()
-      URL.revokeObjectURL(url)
-      setCurrentPassword('')
-      setExportPassphrase('')
-      setNotice({ ok: true, text: `✅ 已生成并下载加密备份包：${res.filename}` })
-    } catch (err) {
-      setNotice({ ok: false, text: err instanceof Error ? err.message : '导出备份失败' })
-    } finally {
-      setExporting(false)
-    }
-  }
-
-  async function doImport() {
-    setNotice(null)
-    if (!backupFile) {
-      setNotice({ ok: false, text: '请先选择 .cdtbackup 加密备份文件' })
-      return
-    }
-    if (!importPassphrase) {
-      setNotice({ ok: false, text: '请输入导出该备份时设置的解密口令' })
-      return
-    }
-    setImporting(true)
-    try {
-      const buf = await backupFile.arrayBuffer()
-      const dataB64 = arrayBufferToBase64(buf)
-      await post<{ ok: boolean; username: string }>(
-        '/api/v1/backup/import',
-        {
-          data_b64: dataB64,
-          passphrase: importPassphrase,
-        },
-        SLOW_TIMEOUT_MS,
-      )
-      setImportPassphrase('')
-      setNotice({ ok: true, text: '✅ 加密备份校验并恢复成功，正在重新加载面板…' })
-      onRestored('加密备份已完整恢复')
-      window.setTimeout(() => window.location.reload(), 350)
-    } catch (err) {
-      setNotice({ ok: false, text: err instanceof Error ? err.message : '恢复备份失败' })
-    } finally {
-      setImporting(false)
-    }
-  }
-
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-      <div className="section-head" style={{ marginBottom: 0 }}>
-        <h2>
-          <Download size={14} /> 导出全量加密备份包
-        </h2>
-        <span className="section-sub">含 SQLite 在线快照与主密钥，跨机迁移免重填 AK</span>
-      </div>
-      <div className="account-card">
-        <div className="grid-2">
-          <div className="field">
-            <label htmlFor="bkCurPw">当前管理员登录密码</label>
-            <input
-              id="bkCurPw"
-              className="input"
-              type="password"
-              value={currentPassword}
-              onChange={(e) => setCurrentPassword(e.target.value)}
-              placeholder="验证当前管理员身份"
-              autoComplete="current-password"
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="bkExpPass">备份加密口令（至少 8 位）</label>
-            <input
-              id="bkExpPass"
-              className="input"
-              type="password"
-              value={exportPassphrase}
-              onChange={(e) => setExportPassphrase(e.target.value)}
-              placeholder="用于加密备份包，恢复时需输入"
-              autoComplete="new-password"
-            />
-          </div>
-        </div>
-        <div className="hint">
-          使用 <code>VACUUM INTO</code> 在线快照 + <code>PBKDF2-SHA256 (260k) + AES-256-GCM</code>{' '}
-          口令密封。请妥善保管口令，遗忘口令无法解密。
-        </div>
-        <div>
-          <button className="btn primary" onClick={() => void doExport()} disabled={exporting || importing}>
-            {exporting ? <LoaderCircle size={14} className="spin" /> : <Download size={14} />}
-            导出加密备份
-          </button>
-        </div>
-      </div>
-
-      <div className="section-head" style={{ marginBottom: 0 }}>
-        <h2>
-          <Upload size={14} /> 从加密备份在线恢复
-        </h2>
-        <span className="section-sub">隔离完整性校验通过后原子热切换，无需重启容器</span>
-      </div>
-      <div className="account-card">
-        <div className="grid-2">
-          <div className="field">
-            <label htmlFor="bkFile">选择备份文件（.cdtbackup）</label>
-            <input
-              id="bkFile"
-              className="input"
-              type="file"
-              accept=".cdtbackup,.json,application/octet-stream"
-              onChange={(e) => setBackupFile(e.target.files?.[0] ?? null)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="bkImpPass">备份解密口令</label>
-            <input
-              id="bkImpPass"
-              className="input"
-              type="password"
-              value={importPassphrase}
-              onChange={(e) => setImportPassphrase(e.target.value)}
-              placeholder="输入导出备份时设定的口令"
-              autoComplete="off"
-            />
-          </div>
-        </div>
-        <div className="hint" style={{ color: 'var(--amber)' }}>
-          注意：恢复会用备份包内的全部实例、编组、密钥与设置覆盖当前面板数据。
-        </div>
-        <div>
-          <button className="btn" onClick={() => void doImport()} disabled={importing || exporting}>
-            {importing ? <LoaderCircle size={14} className="spin" /> : <ArchiveRestore size={14} />}
-            验证并立即恢复
-          </button>
-        </div>
-      </div>
-
-      {notice && (
-        <div
-          className="auth-error"
-          style={{
-            background: notice.ok ? 'var(--green-soft)' : 'var(--red-soft)',
-            color: notice.ok ? 'var(--green)' : 'var(--red)',
-          }}
-        >
-          {!notice.ok && <TriangleAlert size={14} />}
-          {notice.text}
-        </div>
-      )}
-    </div>
   )
 }
 

@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/mail"
+	"net/netip"
 	"net/smtp"
 	"net/url"
 	"regexp"
@@ -25,20 +26,35 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-const tgMaxRunes = 4000
+const (
+	tgMaxRunes     = 4000
+	DefaultBarkURL = "https://api.day.app"
+)
 
 var (
 	secretKeys = []string{
+		"totp_secret",
 		"notify_tg_token",
 		"notify_tg_proxy",
 		"notify_mail_password",
 		"notify_mail_username",
 		"notify_wh_url",
 		"notify_wh_headers",
+		"notify_bark_device_key",
+		"notify_bark_basic_username",
+		"notify_bark_basic_password",
 		"ddns_cf_token",
 		"ddns_cf_key",
 	}
-	botPathRe = regexp.MustCompile(`(?i)(/bot)[^/\s]+`)
+	botPathRe    = regexp.MustCompile(`(?i)(/bot)[^/\s]+`)
+	akSigParamRe = regexp.MustCompile(`(?i)(AccessKeyId|Signature|AccessKeySecret)=[^&\s]+`)
+	basicAuthRe  = regexp.MustCompile(`(?i)(Authorization:\s*Basic\s+|Basic\s+)[A-Za-z0-9+/=]{8,}`)
+	cfRayRe      = regexp.MustCompile(`^[0-9a-f]{16,32}(?:-[A-Z]{3})?$`)
+	metaCIDRs    = []netip.Prefix{
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("100.100.100.200/32"),
+	}
 )
 
 func EnabledChannels(cfg map[string]string) []string {
@@ -52,24 +68,76 @@ func EnabledChannels(cfg map[string]string) []string {
 	if cfg["notify_wh_enabled"] == "1" && strings.TrimSpace(cfg["notify_wh_url"]) != "" {
 		ch = append(ch, "webhook")
 	}
+	if cfg["notify_bark_enabled"] == "1" && strings.TrimSpace(cfg["notify_bark_device_key"]) != "" {
+		ch = append(ch, "bark")
+	}
 	return ch
 }
 
-// SafeError redacts configured secrets (>=4 runes) and /bot<token>/ paths, capping at 300 runes.
+// SafeError redacts configured secrets (>=4 runes), /bot<token>/ paths, and common auth tokens, capping at 300 runes.
 func SafeError(errText string, cfg map[string]string) string {
 	text := errText
 	for _, k := range secretKeys {
-		val := strings.TrimSpace(cfg[k])
-		if len([]rune(val)) >= 4 {
-			text = strings.ReplaceAll(text, val, "***")
+		raw := cfg[k]
+		if len([]rune(raw)) >= 4 {
+			text = strings.ReplaceAll(text, raw, "***")
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed != raw && len([]rune(trimmed)) >= 4 {
+			text = strings.ReplaceAll(text, trimmed, "***")
 		}
 	}
 	text = botPathRe.ReplaceAllString(text, "${1}***")
+	text = akSigParamRe.ReplaceAllString(text, "${1}=***")
+	text = basicAuthRe.ReplaceAllString(text, "${1}***")
 	r := []rune(text)
 	if len(r) > 300 {
 		return string(r[:300])
 	}
 	return text
+}
+
+func isBlockedMetadataIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, pfx := range metaCIDRs {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func safeDialContext(timeout time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: timeout}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if isBlockedMetadataIP(ip) {
+				return nil, errors.New("禁止访问链路本地或云元数据地址")
+			}
+			return dialer.DialContext(ctx, network, addr)
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		for _, ipAddr := range ips {
+			if isBlockedMetadataIP(ipAddr.IP) {
+				return nil, errors.New("目标地址解析到受限的链路本地或云元数据网段")
+			}
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("无法解析主机 %s", host)
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+	}
 }
 
 func ResultText(results map[string]string, order []string, what string) string {
@@ -141,7 +209,7 @@ func (d *Dispatcher) NoteNotify(st *store.Store, eventID int64, results map[stri
 	if st == nil || eventID <= 0 || len(results) == 0 {
 		return
 	}
-	order := []string{"telegram", "email", "webhook"}
+	order := []string{"telegram", "email", "webhook", "bark"}
 	for k := range results {
 		found := false
 		for _, o := range order {
@@ -172,6 +240,8 @@ func (d *Dispatcher) Send(cfg map[string]string, channel string, msg messages.Me
 		return sendEmailSMTP(cfg, d.Brand, timeout, msg, d.Clk.Now())
 	case "webhook":
 		return d.sendWebhook(cfg, msg)
+	case "bark":
+		return d.sendBark(cfg, msg)
 	default:
 		return fmt.Errorf("未知通知渠道: %s", channel)
 	}
@@ -503,4 +573,158 @@ func (d *Dispatcher) sendWebhook(cfg map[string]string, msg messages.Message) er
 		return fmt.Errorf("Webhook 返回 HTTP %d", resp.StatusCode)
 	}
 	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Bark (Official / Self-hosted + Optional Basic Auth + No Redirect Leak)
+// ---------------------------------------------------------------------------
+
+// ValidateBarkURL validates a Bark server base URL, rejecting credentials in URL, query/fragment, spaces, or non-HTTP(S) schemes.
+func ValidateBarkURL(raw string) (*url.URL, error) {
+	address := strings.TrimSpace(raw)
+	if address == "" {
+		address = DefaultBarkURL
+	}
+	for _, r := range address {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return nil, &store.ValidationError{Message: "请填写 Bark 服务器的 HTTP(S) 地址，Basic 认证请使用单独的字段"}
+		}
+	}
+	parsed, parseErr := url.Parse(address)
+	validURL := parseErr == nil &&
+		(parsed.Scheme == "http" || parsed.Scheme == "https") &&
+		parsed.Hostname() != "" &&
+		parsed.User == nil &&
+		parsed.RawQuery == "" &&
+		parsed.Fragment == ""
+	if !validURL {
+		return nil, &store.ValidationError{Message: "请填写 Bark 服务器的 HTTP(S) 地址，Basic 认证请使用单独的字段"}
+	}
+	return parsed, nil
+}
+
+func (d *Dispatcher) sendBark(cfg map[string]string, msg messages.Message) error {
+	deviceKey := strings.TrimSpace(cfg["notify_bark_device_key"])
+	if deviceKey == "" {
+		return &store.ValidationError{Message: "请填写 Bark 设备密钥"}
+	}
+	parsed, err := ValidateBarkURL(cfg["notify_bark_url"])
+	if err != nil {
+		return err
+	}
+
+	path := strings.TrimRight(parsed.Path, "/")
+	if !strings.HasSuffix(path, "/push") {
+		path += "/push"
+	}
+	endpoint := (&url.URL{
+		Scheme: parsed.Scheme,
+		Host:   parsed.Host,
+		Path:   path,
+	}).String()
+
+	basicUser := cfg["notify_bark_basic_username"]
+	basicPass := cfg["notify_bark_basic_password"]
+	if strings.ContainsAny(basicUser, ":\r\n") {
+		return &store.ValidationError{Message: "Bark Basic 认证用户名不能包含冒号或换行符"}
+	}
+	if basicUser != "" && basicPass == "" {
+		return &store.ValidationError{Message: "启用 Bark Basic 认证时请填写密码"}
+	}
+
+	payload := map[string]string{
+		"device_key": deviceKey,
+		"title":      msg.Title,
+		"body":       msg.Text,
+	}
+	if grp := strings.TrimSpace(cfg["notify_bark_group"]); grp != "" {
+		payload["group"] = grp
+	}
+	if snd := strings.TrimSpace(cfg["notify_bark_sound"]); snd != "" {
+		payload["sound"] = snd
+	}
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(payload); err != nil {
+		return err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))))
+	if err != nil {
+		return fmt.Errorf("Bark 请求构造失败")
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	if basicUser != "" {
+		req.SetBasicAuth(basicUser, basicPass)
+	}
+
+	// Never follow redirects so Basic Auth credentials and device_key cannot leak cross-origin.
+	timeout := time.Duration(d.TimeoutSec * float64(time.Second))
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	baseClient := d.HTTP
+	if baseClient == nil {
+		baseClient = &http.Client{Timeout: timeout}
+	}
+	noRedirectClient := *baseClient
+	if noRedirectClient.Transport == nil {
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr := dt.Clone()
+			tr.DialContext = safeDialContext(timeout)
+			noRedirectClient.Transport = tr
+		}
+	}
+	noRedirectClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	resp, err := noRedirectClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("Bark 请求失败（%s）", SafeError(err.Error(), cfg))
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	_ = resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		detail := fmt.Sprintf("Bark 返回 HTTP %d", resp.StatusCode)
+		switch resp.StatusCode {
+		case http.StatusUnauthorized:
+			detail += "，请核对 Basic 认证账号和密码"
+		case http.StatusForbidden:
+			if strings.EqualFold(headerValue(resp.Header, "CF-Mitigated"), "challenge") {
+				detail += "，Cloudflare 对此请求发起了安全验证"
+			} else {
+				detail += "，请检查 Bark 或反向代理的访问规则"
+			}
+			if ray := headerValue(resp.Header, "CF-Ray"); cfRayRe.MatchString(ray) {
+				detail += fmt.Sprintf("（Cloudflare Ray ID %s）", ray)
+			}
+		}
+		return errors.New(detail)
+	}
+
+	var result map[string]any
+	if err := json.Unmarshal(raw, &result); err != nil || result == nil {
+		return errors.New("Bark 返回了无法解析的响应")
+	}
+	codeNum, ok := result["code"].(float64)
+	if !ok || codeNum != 200 {
+		return errors.New("Bark 拒绝了推送请求")
+	}
+	return nil
+}
+
+func headerValue(h http.Header, name string) string {
+	if v := h.Get(name); v != "" {
+		return v
+	}
+	for k, vals := range h {
+		if strings.EqualFold(k, name) && len(vals) > 0 {
+			return vals[0]
+		}
+	}
+	return ""
 }

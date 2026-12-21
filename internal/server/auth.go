@@ -1,8 +1,11 @@
 package server
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"html"
 	"log"
 	"net"
 	"net/http"
@@ -13,6 +16,8 @@ import (
 
 	"github.com/ceozero/cdt-management-go/internal/clock"
 	"github.com/ceozero/cdt-management-go/internal/config"
+	"github.com/ceozero/cdt-management-go/internal/messages"
+	"github.com/ceozero/cdt-management-go/internal/provider/notify"
 	"github.com/ceozero/cdt-management-go/internal/security"
 	"github.com/ceozero/cdt-management-go/internal/store"
 )
@@ -106,14 +111,43 @@ func (s *Server) clientKeys(r *http.Request) []string {
 	peer := peerHost(r)
 	keys := []string{peer}
 	if s.Cfg.IsTrustedProxy(peer) {
-		xff := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0])
-		if xff != "" && xff != peer {
-			if _, err := netip.ParseAddr(xff); err == nil {
-				keys = append(keys, xff)
+		parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			cand := strings.TrimSpace(parts[i])
+			if cand == "" || cand == peer {
+				continue
 			}
+			if _, err := netip.ParseAddr(cand); err != nil {
+				continue
+			}
+			if s.Cfg.IsTrustedProxy(cand) {
+				continue
+			}
+			keys = append(keys, cand)
+			break
 		}
 	}
 	return keys
+}
+
+func sanitizeLoginUsername(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.Join(strings.Fields(b.String()), " ")
+	if cleaned == "" {
+		return "空"
+	}
+	runes := []rune(cleaned)
+	if len(runes) > 64 {
+		return string(runes[:64]) + "…"
+	}
+	return cleaned
 }
 
 func (l *loginRateLimiter) overLimitLocked(key string, limit int, now float64) bool {
@@ -158,7 +192,7 @@ func (l *loginRateLimiter) RateLimited(keys []string) bool {
 	return false
 }
 
-func (l *loginRateLimiter) RecordFailure(keys []string) {
+func (l *loginRateLimiter) RecordFailure(keys []string) int {
 	now := l.clk.UnixFloat()
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -177,8 +211,71 @@ func (l *loginRateLimiter) RecordFailure(keys []string) {
 		}
 	}
 	for _, k := range keys {
-		l.failures[k] = append(l.failures[k], now)
+		var kept []float64
+		for _, ts := range l.failures[k] {
+			if now-ts < loginWindowSec {
+				kept = append(kept, ts)
+			}
+		}
+		l.failures[k] = append(kept, now)
 	}
+	if len(keys) == 0 {
+		return 0
+	}
+	return len(l.failures[keys[len(keys)-1]])
+}
+
+func parseRecoveryHashes(raw string) []string {
+	var arr []string
+	if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &arr); err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(arr))
+	for _, item := range arr {
+		if s := strings.TrimSpace(item); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (s *Server) fireLoginAlert(cfg map[string]string, title, detail, level string) {
+	if level == "" {
+		level = "warning"
+	}
+	evID := s.Store.AddEvent(store.AddEventOpts{
+		Kind:   "system",
+		Title:  title,
+		Detail: detail,
+		Level:  level,
+	})
+	if cfg == nil || cfg["notify_on_login"] == "0" {
+		return
+	}
+	if len(notify.EnabledChannels(cfg)) == 0 || s.Coord == nil || s.Coord.Notify == nil {
+		return
+	}
+	icon := "⚠️"
+	if level == "info" {
+		icon = "🔐"
+	}
+	notifyTitle := "CDT " + title
+	text := fmt.Sprintf("%s %s\n%s", icon, notifyTitle, detail)
+	htmlBody := fmt.Sprintf("<b>%s %s</b>\n%s", icon, html.EscapeString(notifyTitle), html.EscapeString(detail))
+	msg := messages.Message{
+		Kind:  "security",
+		Title: notifyTitle,
+		HTML:  htmlBody,
+		Text:  text,
+	}
+	cfgCopy := make(map[string]string, len(cfg))
+	for k, v := range cfg {
+		cfgCopy[k] = v
+	}
+	go func() {
+		results := s.Coord.Notify.SendAll(cfgCopy, msg)
+		s.Coord.Notify.NoteNotify(s.Store, evID, results)
+	}()
 }
 
 func (l *loginRateLimiter) Reset(keys []string) {
@@ -238,7 +335,7 @@ func requireCSRF(r *http.Request) error {
 		return httpError(http.StatusForbidden, "CSRF 校验失败")
 	}
 	hdr := r.Header.Get("X-CDT-CSRF")
-	if hdr == "" || hdr != c.Value {
+	if hdr == "" || subtle.ConstantTimeCompare([]byte(hdr), []byte(c.Value)) != 1 {
 		return httpError(http.StatusForbidden, "CSRF 校验失败")
 	}
 	return nil

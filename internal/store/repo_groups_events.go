@@ -411,7 +411,7 @@ func (s *Store) DeleteShiftGroup(groupID int64) error {
 		return err
 	}
 	if _, err := tx.Exec(
-		`UPDATE dns_records SET target_kind='', target_id=0, last_ip='', last_status='', last_at=0, updated_at=? WHERE target_kind='group' AND target_id=?`,
+		`UPDATE dns_records SET target_kind='', target_id=0, last_ip='', last_ipv6='', last_status='', last_at=0, updated_at=? WHERE target_kind='group' AND target_id=?`,
 		s.clk.Unix(), groupID,
 	); err != nil {
 		return err
@@ -768,7 +768,7 @@ func (s *Store) DeleteBalanceGroup(groupID int64) error {
 		return err
 	}
 	if _, err := tx.Exec(
-		`UPDATE dns_records SET target_kind='', target_id=0, last_ip='', last_status='', last_at=0, updated_at=? WHERE target_kind='balance' AND target_id=?`,
+		`UPDATE dns_records SET target_kind='', target_id=0, last_ip='', last_ipv6='', last_status='', last_at=0, updated_at=? WHERE target_kind='balance' AND target_id=?`,
 		s.clk.Unix(), groupID,
 	); err != nil {
 		return err

@@ -883,3 +883,83 @@ func CostBreaker(s store.Server, cost, limit float64, currency, mode string) Mes
 	}, "\n")
 	return makeMessage("cost_breaker", "🛑 <b>"+html.EscapeString(title)+"</b>", title, body)
 }
+
+type EIPReplaceOpts struct {
+	Event      string
+	Label      string
+	Success    bool
+	InstanceID string
+	RegionID   string
+	FromIP     string
+	ToIP       string
+	IP         string
+	DDNS       string
+	Bandwidth  string
+	PeerLabel  string
+	PeerIP     string
+	PeerState  string
+	Reason     string
+	Warning    string
+}
+
+// EIPReplace builds the unified notification card for IP replacement, rollback, and old-IP release.
+func EIPReplace(opts EIPReplaceOpts) Message {
+	icon := "✅"
+	if !opts.Success {
+		icon = "⚠️"
+	}
+	lbl := strings.TrimSpace(opts.Label)
+	if lbl == "" {
+		lbl = "—"
+	}
+	title := fmt.Sprintf("CDT %s报告（实例：%s）", opts.Event, lbl)
+
+	var lines []string
+	if !opts.Success {
+		reason := strings.TrimSpace(opts.Reason)
+		if reason == "" {
+			reason = "未知原因"
+		}
+		lines = append(lines, fmt.Sprintf("❌ <b>%s</b>", html.EscapeString(reason)), "")
+	} else if opts.FromIP != "" && opts.ToIP != "" {
+		lines = append(lines, fmt.Sprintf("🌐 <b>%s → %s</b>", html.EscapeString(opts.FromIP), html.EscapeString(opts.ToIP)), "")
+	}
+	lines = append(lines, fmt.Sprintf("🖥 %s", html.EscapeString(lbl)))
+	if opts.InstanceID != "" {
+		lines = append(lines, fmt.Sprintf("┃ 📦 实例：<code>%s</code>", html.EscapeString(opts.InstanceID)))
+	}
+	if opts.RegionID != "" {
+		regLabel := opts.RegionID
+		if mapped, ok := RegionLabels[opts.RegionID]; ok {
+			regLabel = mapped
+		}
+		lines = append(lines, fmt.Sprintf("┃ 📍 地域：%s", html.EscapeString(regLabel)))
+	}
+	if !opts.Success && opts.FromIP != "" {
+		lines = append(lines, fmt.Sprintf("┃ 🌐 当前 IP：%s", html.EscapeString(opts.FromIP)))
+	} else if opts.Success && opts.IP != "" {
+		lines = append(lines, fmt.Sprintf("┃ 🌐 IP：%s", html.EscapeString(opts.IP)))
+	}
+	if opts.DDNS != "" {
+		lines = append(lines, fmt.Sprintf("┃ ☁️ DDNS：%s", html.EscapeString(opts.DDNS)))
+	}
+	if opts.Bandwidth != "" {
+		lines = append(lines, fmt.Sprintf("┃ 📶 带宽：%s", html.EscapeString(opts.Bandwidth)))
+	}
+	if opts.PeerLabel != "" && (opts.PeerIP != "" || opts.PeerState != "") {
+		peerIcon := "🗑"
+		if strings.Contains(opts.PeerState, "保留") {
+			peerIcon = "🔙"
+		}
+		detail := opts.PeerState
+		if opts.PeerIP != "" {
+			detail = strings.TrimSpace(opts.PeerIP + " " + opts.PeerState)
+		}
+		lines = append(lines, fmt.Sprintf("┃ %s %s：%s", peerIcon, html.EscapeString(opts.PeerLabel), html.EscapeString(detail)))
+	}
+	if opts.Warning != "" {
+		lines = append(lines, fmt.Sprintf("┃ ⚠️ 注意：%s", html.EscapeString(opts.Warning)))
+	}
+	lines = append(lines, Sep)
+	return titledMessage("eip_replace", icon, title, strings.Join(lines, "\n"))
+}

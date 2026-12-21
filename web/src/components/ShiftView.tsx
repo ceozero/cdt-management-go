@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { ArrowRight, Clock3, Globe2, LoaderCircle, Pencil, Plus, Repeat, Trash2, Zap } from 'lucide-react'
 import type { ShiftGroup } from '../types'
 import { IS_GLASS } from '../skin'
+import { useMask } from '../privacy'
 import { currentTs } from '../time'
 import { Badge, Empty, Meter, groupStatePulse, groupStateTone, statusLabel, statusTone } from './ui'
 
@@ -47,6 +48,7 @@ export default function ShiftView({
   onDelete,
   onSwitch,
 }: Props) {
+  const mask = useMask()
   // 秒级倒计时只需要在这一页重渲染。挂在 App 上会让整棵树每秒重置一次，
   // 弹窗里的 <select>、输入框都会被反复打断。
   // 时间基准用后端时钟（currentTs）：同步点 + 浏览器流逝的时间，
@@ -187,7 +189,7 @@ export default function ShiftView({
                       DDNS
                       <span className="dns-chip">
                         <Globe2 size={10} />
-                        <span className="dns-chip-text">{group.ddns_record}</span>
+                        <span className="dns-chip-text">{mask.domain(group.ddns_record)}</span>
                       </span>
                     </span>
                   )}
@@ -236,14 +238,14 @@ export default function ShiftView({
                             <Badge tone={statusTone(server.instance_status)}>
                               {statusLabel(server.instance_status, server.stopped_mode)}
                             </Badge>
-                            <code>{server.instance_id || '未填实例'}</code>
+                            <code>{server.instance_id ? mask.id(server.instance_id) : '未填实例'}</code>
                           </div>
                         </div>
                         <div className="slot-side">
                           {member.is_duty && <span className="duty-tag">当班</span>}
                           <div className="slot-ip">
                             <span className="addr-chip" title="公网 IP">
-                              {server.public_ip || '无公网 IP'}
+                              {server.public_ip ? mask.ip(server.public_ip) : '无公网 IP'}
                             </span>
                           </div>
                           <Meter

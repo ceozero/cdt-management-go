@@ -65,12 +65,49 @@ func (s *Scheduler) Start(parent context.Context) {
 	s.cancel = cancel
 	s.started = true
 
-	s.wg.Add(4)
+	s.wg.Add(5)
+	go s.eipLoop(ctx)
 	go s.reconcileLoop(ctx)
 	go s.shiftAwaitLoop(ctx)
 	go s.balanceAwaitLoop(ctx)
 	go s.confirmLoop(ctx)
-	log.Printf("INFO [scheduler] 四通道后台调度已启动（默认对账间隔 %d 秒）", s.Coord.Cfg.ReconcileInterval)
+	log.Printf("INFO [scheduler] 后台调度器已启动（默认对账间隔 %d 秒）", s.Coord.Cfg.ReconcileInterval)
+}
+
+func (s *Scheduler) automate(fn func()) {
+	allowed, release := s.Coord.EnterEIPShared()
+	if !allowed {
+		return
+	}
+	defer release()
+	fn()
+}
+
+func (s *Scheduler) eipLoop(ctx context.Context) {
+	defer s.wg.Done()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		progressed := false
+		safeRun("eip", func() {
+			for ctx.Err() == nil && s.Coord.ProcessOneEIP() {
+				progressed = true
+			}
+		})
+		if progressed {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.Coord.EIPWakeChan():
+		case <-ticker.C:
+		}
+	}
 }
 
 func (s *Scheduler) Stop() {
@@ -157,15 +194,15 @@ func (s *Scheduler) reconcileLoop(ctx context.Context) {
 		}
 
 		safeRun("reconcile", func() {
-			_, _ = s.Coord.ReconcileAll()
+			s.automate(func() { _, _ = s.Coord.ReconcileAll() })
 
 			if cfg, err := s.Coord.Store.GetSettings(); err == nil {
-				s.Coord.ReconcileBalanceAll(cfg)
-				s.MaybeDailyReport(cfg)
-				_ = s.Coord.ReconcileDNS(cfg, false)
+				s.automate(func() { s.Coord.ReconcileBalanceAll(cfg) })
+				s.automate(func() { s.MaybeDailyReport(cfg) })
+				s.automate(func() { _ = s.Coord.ReconcileDNS(cfg, false) })
 			}
 
-			_ = s.Coord.RefreshBillingDue()
+			s.automate(func() { _ = s.Coord.RefreshBillingDue() })
 
 			now := s.Coord.Clk.UnixFloat()
 			if now-lastPrune > 3600 {
@@ -191,7 +228,7 @@ func (s *Scheduler) shiftAwaitLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			safeRun("shift_await", func() {
-				s.Coord.ReconcileShiftAwaiting()
+				s.automate(s.Coord.ReconcileShiftAwaiting)
 			})
 		}
 	}
@@ -208,7 +245,7 @@ func (s *Scheduler) balanceAwaitLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			safeRun("balance_await", func() {
-				s.Coord.ReconcileBalanceAwaiting()
+				s.automate(s.Coord.ReconcileBalanceAwaiting)
 			})
 		}
 	}
@@ -221,7 +258,7 @@ func (s *Scheduler) confirmLoop(ctx context.Context) {
 
 	for {
 		safeRun("confirm", func() {
-			s.ConfirmPendingEvents(nil)
+			s.automate(func() { s.ConfirmPendingEvents(nil) })
 		})
 		select {
 		case <-ctx.Done():
@@ -256,9 +293,13 @@ func (s *Scheduler) ConfirmPendingEvents(nowOverride *int64) {
 	var kSchedMap map[int64]store.Keepalive
 	kSchedLoaded := false
 
+	blocked := s.Coord.Store.ListEIPPendingServerIDs(true)
 	for _, ev := range pendingEvents {
 		eid := ev.ID
 		sid := ev.ServerID
+		if blocked[sid] {
+			continue
+		}
 		pending := strings.TrimSpace(ev.PendingStatus)
 		pKind := strings.TrimSpace(ev.PendingKind)
 		if sid <= 0 || pending == "" {

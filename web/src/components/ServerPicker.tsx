@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Check, HeartPulse, TriangleAlert } from 'lucide-react'
 import { del } from '../api'
 import { ownerBase, ownerIcon, ownerLabel, ownerTone } from '../owners'
+import { useMask } from '../privacy'
 import type { Server } from '../types'
 import { Modal, OwnerIcon } from './ui'
 
@@ -38,6 +39,7 @@ export default function ServerPicker({
   onPick,
   onKeepaliveCleared,
 }: Props) {
+  const mask = useMask()
   const [confirming, setConfirming] = useState<Server | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -161,7 +163,9 @@ export default function ServerPicker({
               >
                 <span className="server-pick-main">
                   <span className="server-pick-name">{server.label}</span>
-                  <code className="server-pick-id">{server.instance_id || '未填实例 ID'}</code>
+                  <code className="server-pick-id">
+                    {server.instance_id ? mask.id(server.instance_id) : '未填实例 ID'}
+                  </code>
                 </span>
                 <span
                   className={`owner-tag ${ownerTone(owner)}${owner && !owner.active ? ' paused' : ''}`}

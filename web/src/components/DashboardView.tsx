@@ -10,6 +10,7 @@ import {
   Info,
   Loader2,
   MapPin,
+  Network,
   Repeat,
   Scale,
   Server as ServerIcon,
@@ -24,6 +25,7 @@ import type { EventItem, Overview } from '../types'
 import { IS_GLASS } from '../skin'
 import { clockText, timeAgo } from '../time'
 import { regionLabel } from '../regions'
+import { useMask } from '../privacy'
 import { ownerBase, ownerIcon, ownerLabel } from '../owners'
 import { Badge, Empty, Meter, OwnerIcon, Ring, money, statusLabel, statusTone } from './ui'
 
@@ -60,6 +62,7 @@ const EVENT_ICON: Record<string, typeof Info> = {
   // 巡检 / 费用这类「读不到数据但系统还在跑」的事件拿 warning 当形状，颜色看 level。
   // 以前没有这条映射，会落到 Info 的圆圈图标，和 kind=error 的旧事件长得不一样。
   warning: AlertTriangle,
+  eip_replace: Network,
 }
 
 /** 事件列表默认露这么多条，点一次「显示更多事件」再加这么多（后端最多给 20 条） */
@@ -72,6 +75,7 @@ export default function DashboardView({
   overview: Overview
   onNavigate: (view: 'servers' | 'keepalive' | 'shift' | 'balance') => void
 }) {
+  const mask = useMask()
   // 后端一次给最近 20 条，先露 8 条，剩下的点「显示更多事件」再展开
   const [eventCount, setEventCount] = useState(RECENT_EVENT_PAGE)
   const running = overview.servers.filter((server) => server.instance_status === 'Running').length
@@ -274,8 +278,8 @@ export default function DashboardView({
                               {server.label}
                             </span>
                           </div>
-                          <span className="inst-id" title={`实例 ID：${server.instance_id}`}>
-                            {server.instance_id}
+                          <span className="inst-id" title={`实例 ID：${mask.id(server.instance_id)}`}>
+                            {mask.id(server.instance_id)}
                           </span>
                         </div>
                       </td>
@@ -288,7 +292,9 @@ export default function DashboardView({
                         </span>
                       </td>
                       <td data-label="IP">
-                        <span className="addr-chip">{server.public_ip || '无公网 IP'}</span>
+                        <span className="addr-chip">
+                          {server.public_ip ? mask.ip(server.public_ip) : '无公网 IP'}
+                        </span>
                       </td>
                       {/* 「当班」跟在归属后面：它描述的是这台机器在换班组里的角色，
                           挂在别名后面反而像实例名的一部分 */}
@@ -381,33 +387,14 @@ export default function DashboardView({
   )
 }
 
-// 通知永远是流程的最后一步：事件都是「确认状态到位 → 同步 DDNS → 推送通知」。
-// 旧版本的事件把「已推送…通知」记在了确认之前，这里按显示顺序沉到最后，
-// 让历史事件和新事件读起来一致（各自保持原有的先后关系）。
-// 文案有三代：「已推送 xxx 通知」（更早）、「报告已发送 / 报告发送失败：xxx」（1.3.0 及以前）
-// 和现在的「通知已发送 / 通知发送失败：xxx」。三个都认，历史事件才不会错位。
-function isNotifyStep(text: string) {
-  return text.includes('通知') || text.includes('报告')
-}
-
-function orderSteps(steps: { ts: number; text: string }[]) {
-  if (steps.length < 2) return steps
-  const notify: typeof steps = []
-  const rest: typeof steps = []
-  for (const step of steps) {
-    if (isNotifyStep(step.text)) notify.push(step)
-    else rest.push(step)
-  }
-  return notify.length ? [...rest, ...notify] : steps
-}
-
 function EventRow({ event }: { event: EventItem }) {
   const [open, setOpen] = useState(false)
   const Icon = EVENT_ICON[event.kind] ?? Info
   const level = event.level === 'error' ? 'error' : event.level === 'warning' ? 'warning' : 'info'
   const running = event.status === 'running'
   const failed = event.status === 'error'
-  const steps = orderSteps(event.progress ?? [])
+  // 进度严格按真实发生时刻显示（中途阶段通知不再被强制沉底造成时间错序）
+  const steps = event.progress ?? []
   const hasProgress = steps.length > 0
   const finishedAt = event.finished_at || 0
 

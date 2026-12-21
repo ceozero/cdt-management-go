@@ -82,7 +82,8 @@ type Coordinator struct {
 	groupLocksMu sync.Mutex
 	groupLocks   map[int64]*timedMutex
 
-	balanceMu sync.Mutex
+	balanceLocksMu sync.Mutex
+	balanceLocks   map[int64]*timedMutex
 
 	awaitMu   sync.Mutex
 	awaiting  map[int64]awaitWindow
@@ -95,6 +96,13 @@ type Coordinator struct {
 	tzCacheAt   float64
 	tzCacheName string
 	tzWarned    bool
+
+	eipGateMu       sync.Mutex
+	eipReaders      int
+	eipExclusive    bool
+	eipWakeCh       chan struct{}
+	eipPreviewMu    sync.Mutex
+	eipPreviewCache map[int64]cachedEIPPreview
 }
 
 func NewCoordinator(
@@ -109,18 +117,21 @@ func NewCoordinator(
 		clk = clock.RealClock{}
 	}
 	return &Coordinator{
-		Cfg:            cfg,
-		Store:          st,
-		Aliyun:         ali,
-		DDNS:           ddns,
-		Notify:         ntf,
-		Probe:          probe.NewProber(4, cfg.DryRun),
-		Clk:            clk,
-		reconcileMu:    newTimedMutex(),
-		groupLocks:     make(map[int64]*timedMutex),
-		awaiting:       make(map[int64]awaitWindow),
-		awaitUsed:      make(map[int64]awaitBudget),
-		trafficChecked: make(map[int64]float64),
+		Cfg:             cfg,
+		Store:           st,
+		Aliyun:          ali,
+		DDNS:            ddns,
+		Notify:          ntf,
+		Probe:           probe.NewProber(4, cfg.DryRun),
+		Clk:             clk,
+		reconcileMu:     newTimedMutex(),
+		groupLocks:      make(map[int64]*timedMutex),
+		balanceLocks:    make(map[int64]*timedMutex),
+		awaiting:        make(map[int64]awaitWindow),
+		awaitUsed:       make(map[int64]awaitBudget),
+		trafficChecked:  make(map[int64]float64),
+		eipWakeCh:       make(chan struct{}, 1),
+		eipPreviewCache: make(map[int64]cachedEIPPreview),
 	}
 }
 
@@ -133,6 +144,33 @@ func (c *Coordinator) shiftGroupMutex(groupID int64) *timedMutex {
 		c.groupLocks[groupID] = m
 	}
 	return m
+}
+
+func (c *Coordinator) balanceGroupMutex(groupID int64) *timedMutex {
+	c.balanceLocksMu.Lock()
+	defer c.balanceLocksMu.Unlock()
+	m, ok := c.balanceLocks[groupID]
+	if !ok {
+		m = newTimedMutex()
+		c.balanceLocks[groupID] = m
+	}
+	return m
+}
+
+// ResetRuntimeCaches clears all in-memory transient caches (called after backup restore).
+func (c *Coordinator) ResetRuntimeCaches() {
+	c.eipPreviewMu.Lock()
+	clear(c.eipPreviewCache)
+	c.eipPreviewMu.Unlock()
+
+	c.awaitMu.Lock()
+	clear(c.awaiting)
+	clear(c.awaitUsed)
+	c.awaitMu.Unlock()
+
+	c.trafficMu.Lock()
+	clear(c.trafficChecked)
+	c.trafficMu.Unlock()
 }
 
 // Triple-brake shift await window helpers

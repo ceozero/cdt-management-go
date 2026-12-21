@@ -164,9 +164,18 @@ func IsPublicIPv6(value string) bool {
 	return true
 }
 
+type RecordSnapshot struct {
+	Name     string `json:"name"`
+	IP       string `json:"ip"`
+	RecordID string `json:"record_id"`
+	ZoneID   string `json:"zone_id"`
+}
+
 type Client interface {
 	Sync(ip string, cfg map[string]string, record string, force bool, verify bool) Result
 	SyncRecordType(ip string, cfg map[string]string, record string, recordType string, force bool, verify bool) Result
+	SnapshotIP(cfg map[string]string, name string, mockIP string) (RecordSnapshot, error)
+	MoveIP(cfg map[string]string, snap RecordSnapshot, previous string, ip string, mockIP string) (string, error)
 	Test(cfg map[string]string) Result
 }
 
@@ -265,6 +274,10 @@ func (c *HTTPClient) resolveZoneID(headers http.Header, cfg map[string]string, r
 }
 
 func (c *HTTPClient) findRecord(headers http.Header, zoneID, record, recordType string) (string, string, bool, error) {
+	return c.findRecordOpts(headers, zoneID, record, recordType, false)
+}
+
+func (c *HTTPClient) findRecordOpts(headers http.Header, zoneID, record, recordType string, unique bool) (string, string, bool, error) {
 	if recordType != "AAAA" {
 		recordType = "A"
 	}
@@ -281,7 +294,7 @@ func (c *HTTPClient) findRecord(headers http.Header, zoneID, record, recordType 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", "", false, nil
+		return "", "", false, fmt.Errorf("Cloudflare 查询记录失败（HTTP %d）", resp.StatusCode)
 	}
 	var payload struct {
 		Success bool `json:"success"`
@@ -289,14 +302,136 @@ func (c *HTTPClient) findRecord(headers http.Header, zoneID, record, recordType 
 			ID      string `json:"id"`
 			Content string `json:"content"`
 		} `json:"result"`
+		ResultInfo struct {
+			TotalCount int `json:"total_count"`
+		} `json:"result_info"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return "", "", false, err
 	}
 	if payload.Success && len(payload.Result) > 0 {
+		if unique && (len(payload.Result) != 1 || (payload.ResultInfo.TotalCount > 1)) {
+			return "", "", false, fmt.Errorf("%s 有多条 A 记录，无法安全切换 IP", record)
+		}
 		return payload.Result[0].ID, payload.Result[0].Content, true, nil
 	}
 	return "", "", false, nil
+}
+
+// SnapshotIP reads the unique Cloudflare A record and its zone/record IDs for EIP replacement & rollback.
+func (c *HTTPClient) SnapshotIP(cfg map[string]string, name string, mockIP string) (RecordSnapshot, error) {
+	name = strings.TrimSpace(name)
+	if c.DryRun {
+		return RecordSnapshot{Name: name, IP: mockIP}, nil
+	}
+	headers, err := buildHeaders(cfg)
+	if err != nil {
+		return RecordSnapshot{}, err
+	}
+	zoneID, err := c.resolveZoneID(headers, cfg, name)
+	if err != nil {
+		return RecordSnapshot{}, err
+	}
+	recID, ip, found, err := c.findRecordOpts(headers, zoneID, name, "A", true)
+	if err != nil {
+		return RecordSnapshot{}, err
+	}
+	if !found || recID == "" {
+		return RecordSnapshot{}, fmt.Errorf("无法读取 %s 的 Cloudflare A 记录", name)
+	}
+	return RecordSnapshot{
+		Name:     name,
+		IP:       ip,
+		RecordID: recID,
+		ZoneID:   zoneID,
+	}, nil
+}
+
+// MoveIP atomically updates only the `content` field of an existing Cloudflare A record (preserving TTL & proxied),
+// aborting without overwriting if the live record no longer points to `previous`.
+func (c *HTTPClient) MoveIP(cfg map[string]string, snap RecordSnapshot, previous string, ip string, mockIP string) (string, error) {
+	if c.DryRun {
+		if mockIP == previous || mockIP == ip {
+			return ip, nil
+		}
+		return mockIP, nil
+	}
+	headers, err := buildHeaders(cfg)
+	if err != nil {
+		return "", err
+	}
+	recURL := fmt.Sprintf("%s/zones/%s/dns_records/%s",
+		strings.TrimRight(c.BaseURL, "/"), url.PathEscape(snap.ZoneID), url.PathEscape(snap.RecordID))
+
+	lastErr := ""
+	wantName := strings.ToLower(strings.TrimRight(strings.TrimSpace(snap.Name), "."))
+	for attempt := 0; attempt < 3; attempt++ {
+		getReq, reqErr := http.NewRequest(http.MethodGet, recURL, nil)
+		if reqErr != nil {
+			lastErr = reqErr.Error()
+		} else {
+			getReq.Header = headers.Clone()
+			resp, doErr := c.HTTP.Do(getReq)
+			if doErr != nil {
+				lastErr = doErr.Error()
+			} else {
+				raw, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				var payload struct {
+					Success bool `json:"success"`
+					Result  struct {
+						Name    string `json:"name"`
+						Type    string `json:"type"`
+						Content string `json:"content"`
+					} `json:"result"`
+				}
+				_ = json.Unmarshal(raw, &payload)
+				gotName := strings.ToLower(strings.TrimRight(strings.TrimSpace(payload.Result.Name), "."))
+				if resp.StatusCode != http.StatusOK || !payload.Success || gotName != wantName || payload.Result.Type != "A" || payload.Result.Content == "" {
+					lastErr = fmt.Sprintf("%s 的 Cloudflare 记录已变更", snap.Name)
+				} else {
+					current := payload.Result.Content
+					if current != previous {
+						return current, nil
+					}
+					if attempt < 2 {
+						patchBody, _ := json.Marshal(map[string]string{"content": ip})
+						patchReq, pErr := http.NewRequest(http.MethodPatch, recURL, bytes.NewReader(patchBody))
+						if pErr != nil {
+							lastErr = pErr.Error()
+						} else {
+							patchReq.Header = headers.Clone()
+							pResp, pDoErr := c.HTTP.Do(patchReq)
+							if pDoErr != nil {
+								lastErr = pDoErr.Error()
+							} else {
+								pRaw, _ := io.ReadAll(pResp.Body)
+								_ = pResp.Body.Close()
+								var pOut struct {
+									Success bool `json:"success"`
+									Result  struct {
+										Content string `json:"content"`
+									} `json:"result"`
+								}
+								_ = json.Unmarshal(pRaw, &pOut)
+								if pResp.StatusCode == http.StatusOK && pOut.Success && pOut.Result.Content == ip {
+									return ip, nil
+								}
+								lastErr = "Cloudflare 未确认写入"
+							}
+						}
+					}
+				}
+			}
+		}
+		if attempt < 2 {
+			c.Clk.Sleep(time.Second)
+		}
+	}
+	if lastErr == "" {
+		lastErr = "仍指向先前的 IP"
+	}
+	return "", fmt.Errorf("无法确认 %s 的 DNS 已更新（%s）", snap.Name, lastErr)
 }
 
 func (c *HTTPClient) createRecord(headers http.Header, zoneID, name, recordType, ip string, ttl int, proxied bool) (bool, string) {

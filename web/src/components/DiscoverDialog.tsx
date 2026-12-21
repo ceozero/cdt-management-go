@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Check, KeyRound, LoaderCircle, MapPin, ScanSearch, TriangleAlert } from 'lucide-react'
 import { SLOW_TIMEOUT_MS, post } from '../api'
+import { useMask } from '../privacy'
 import { regionLabel } from '../regions'
 import type { DiscoveredInstance, Server, SiteType, StopMode } from '../types'
 import { Badge, Modal, Segmented, statusLabel, statusTone } from './ui'
@@ -26,6 +27,7 @@ export default function DiscoverDialog({
   onClose: () => void
   onImported: (message: string) => void
 }) {
+  const mask = useMask()
   const reusableServers = existingServers.filter((s) => s.secret_configured)
   const [credMode, setCredMode] = useState<CredMode>(reusableServers.length > 0 ? 'reuse' : 'manual')
   const [sourceServerId, setSourceServerId] = useState<number>(reusableServers[0]?.id ?? 0)
@@ -290,11 +292,11 @@ export default function DiscoverDialog({
                         {item.already_added && <Badge tone="gray" dot={false}>已添加</Badge>}
                       </div>
                       <div style={{ fontSize: 12, color: 'var(--muted)', display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                        <code>{item.instance_id}</code>
+                        <code>{mask.id(item.instance_id)}</code>
                         <span>
                           <MapPin size={10} style={{ verticalAlign: -1 }} /> {regionLabel(item.region_id)}
                         </span>
-                        <span>IP: {item.public_ip || '无'}</span>
+                        <span>IP: {item.public_ip ? mask.ip(item.public_ip) : '无'}</span>
                         <span>配额 {item.quota_gb} GB</span>
                       </div>
                     </div>

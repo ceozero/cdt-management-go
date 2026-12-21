@@ -1,8 +1,10 @@
 package store
 
 import (
+	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -207,5 +209,152 @@ func TestEncryptedBackupExportWrongPasswordAndLiveAtomicImport(t *testing.T) {
 	rec, _ := st.GetDNSRecord("dual.example.com")
 	if rec == nil || rec.RecordType != "DUAL" || rec.TargetID != sid {
 		t.Fatalf("DNS record after restore = %+v", rec)
+	}
+}
+
+func TestCrossPlatformLogicalBackupOrphanFilteringAndPreserveLocalAuth(t *testing.T) {
+	st, clk := newTestStore(t)
+
+	localPwHash, err := security.HashPassword("LocalAdminPassword123!")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	if _, err := st.InitializeAdmin("localadmin", localPwHash); err != nil {
+		t.Fatalf("InitializeAdmin: %v", err)
+	}
+	if err := st.SetSettings(map[string]string{
+		"totp_enabled": "1",
+		"totp_secret":  "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+	}); err != nil {
+		t.Fatalf("SetSettings local 2FA: %v", err)
+	}
+
+	// Simulate an upstream Python .cdtbackup.json archive (including legacy inline ddns_record & orphan FK rows)
+	pythonPayload := map[string]any{
+		"schema_version": 1,
+		"app_version":    "1.8.16",
+		"exported_at":    clk.Unix(),
+		"settings": map[string]any{
+			"admin_username":             "upstream_other_admin", // MUST be ignored!
+			"admin_password":             "forged_hash",          // MUST be ignored!
+			"totp_enabled":               "0",                    // MUST be ignored!
+			"timezone":                   "Asia/Tokyo",
+			"notify_bark_enabled":        "1",
+			"notify_bark_device_key":     "BARK_SECRET_FROM_PYTHON",
+			"notify_bark_basic_password": "BARK_PASS_FROM_PYTHON",
+			"ddns_enabled":               "1",
+			"ddns_cf_token":              "CF_TOK_FROM_PYTHON",
+		},
+		"servers": []map[string]any{
+			{
+				"id":                10,
+				"label":             "Py-HK-1",
+				"access_key_id":     "LTAI5tPythonHK01",
+				"access_key_secret": "PythonPlainSKInsideEncryptedBackup",
+				"region_id":         "cn-hongkong",
+				"site":              "china",
+				"instance_id":       "i-pyhk01",
+				"quota_gb":          200,
+				"threshold_gb":      180,
+			},
+			{
+				"id":                11,
+				"label":             "Py-HK-2",
+				"access_key_id":     "LTAI5tPythonHK02",
+				"access_key_secret": "PythonPlainSK2",
+				"region_id":         "cn-hongkong",
+				"site":              "china",
+				"instance_id":       "i-pyhk02",
+				"quota_gb":          200,
+				"threshold_gb":      180,
+			},
+		},
+		"keepalives": []map[string]any{
+			// Orphan server_id=99999 from old SQLite without FK enforcement -> must be skipped cleanly!
+			{"id": 1, "server_id": 99999, "enabled": 1, "start_time": "08:00", "end_time": "20:00"},
+		},
+		"shift_groups": []map[string]any{
+			{
+				"id":               5,
+				"name":             "Py换班组",
+				"enabled":          1,
+				"failover_enabled": 1,
+				"ddns_record":      "legacy-py.example.com",
+				"cycle":            "day",
+			},
+		},
+		"shift_members": []map[string]any{
+			{"group_id": 5, "server_id": 10, "position": 0, "hours": 12, "enabled": 1},
+			{"group_id": 5, "server_id": 11, "position": 1, "hours": 12, "enabled": 1},
+			// Orphan member referencing missing server 88888 -> must be skipped!
+			{"group_id": 5, "server_id": 88888, "position": 2, "hours": 12, "enabled": 1},
+		},
+		"dns_records": []map[string]any{
+			// Orphan target_id=77777 -> record kept as unbound instead of failing FK!
+			{"record": "orphan.example.com", "record_type": "A", "target_kind": "server", "target_id": 77777},
+		},
+	}
+	rawJSON, _ := json.Marshal(pythonPayload)
+	env, err := security.EncryptLogicalBackup(rawJSON, "PythonBackupPass99!", "1.8.16", clk.Unix())
+	if err != nil {
+		t.Fatalf("EncryptLogicalBackup: %v", err)
+	}
+	envBytes, _ := json.Marshal(env)
+
+	// Preview must NOT mutate live database
+	preview, err := st.PreviewEncryptedBackup(envBytes, "PythonBackupPass99!")
+	if err != nil {
+		t.Fatalf("PreviewEncryptedBackup: %v", err)
+	}
+	if preview.AppVersion != "1.8.16" || preview.Counts.Servers != 2 || preview.Counts.ShiftGroups != 1 {
+		t.Fatalf("unexpected preview summary: %+v", preview)
+	}
+	if existing, _ := st.ListServers(false); len(existing) != 0 {
+		t.Fatalf("PreviewEncryptedBackup mutated live servers: %d", len(existing))
+	}
+
+	// Restore logical backup
+	summary, adminUser, sessionSwapped, err := st.RestoreAnyEncryptedBackup(envBytes, "PythonBackupPass99!", 60)
+	if err != nil {
+		t.Fatalf("RestoreAnyEncryptedBackup: %v", err)
+	}
+	if sessionSwapped || adminUser != "localadmin" || summary.Counts.Servers != 2 {
+		t.Fatalf("unexpected restore result: swapped=%v user=%q summary=%+v", sessionSwapped, adminUser, summary)
+	}
+
+	// Local admin credentials & 2FA MUST remain untouched!
+	if !security.VerifyPassword("LocalAdminPassword123!", st.GetSetting("admin_password", "")) {
+		t.Fatal("RestoreLogicalBackup overwrote local admin_password!")
+	}
+	if st.GetSetting("totp_enabled", "") != "1" || st.GetSetting("totp_secret", "") != "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP" {
+		t.Fatal("RestoreLogicalBackup overwrote local TOTP 2FA!")
+	}
+
+	// Imported sensitive settings & server SK must be decrypted properly and encrypted at rest (v1:...)
+	if got := st.GetSetting("notify_bark_device_key", ""); got != "BARK_SECRET_FROM_PYTHON" {
+		t.Fatalf("bark device key mismatch: %q", got)
+	}
+	var rawCipher string
+	_ = st.readDB.QueryRow(`SELECT value FROM settings WHERE key = 'notify_bark_device_key'`).Scan(&rawCipher)
+	if !strings.HasPrefix(rawCipher, "v1:") {
+		t.Fatalf("notify_bark_device_key not AES-GCM encrypted at rest: %q", rawCipher)
+	}
+
+	srv10, err := st.GetServer(10, true)
+	if err != nil || srv10 == nil || srv10.AccessKeySecret != "PythonPlainSKInsideEncryptedBackup" {
+		t.Fatalf("restored server 10 SK mismatch: %+v, err=%v", srv10, err)
+	}
+	if srv10.AccessKeyIDMasked != "LTAI******HK01" {
+		t.Fatalf("unexpected AccessKeyIDMasked: %q", srv10.AccessKeyIDMasked)
+	}
+
+	// Legacy inline shift_groups.ddns_record migrated & orphan target unbound
+	legacyRec, _ := st.GetDNSRecord("legacy-py.example.com")
+	if legacyRec == nil || legacyRec.TargetKind != "group" || legacyRec.TargetID != 5 {
+		t.Fatalf("expected legacy shift group ddns_record bound to group 5, got %+v", legacyRec)
+	}
+	orphanRec, _ := st.GetDNSRecord("orphan.example.com")
+	if orphanRec == nil || orphanRec.TargetKind != "" || orphanRec.TargetID != 0 {
+		t.Fatalf("expected orphan DNS target unbound cleanly, got %+v", orphanRec)
 	}
 }

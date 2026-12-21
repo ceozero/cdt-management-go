@@ -22,6 +22,7 @@ import type {
   ShiftGroup,
 } from '../types'
 import { IS_GLASS } from '../skin'
+import { useMask } from '../privacy'
 import { timeAgo } from '../time'
 import { ownerIcon, type OwnerKind } from '../owners'
 import { Badge, Empty, OwnerIcon, Segmented, type Tone } from './ui'
@@ -255,6 +256,7 @@ export default function DNSView({
   onReorder,
   onOpenSettings,
 }: Props) {
+  const mask = useMask()
   const [adding, setAdding] = useState(false)
   const [draft, setDraft] = useState('')
   const [draftType, setDraftType] = useState<DnsRecordType>('A')
@@ -481,7 +483,7 @@ export default function DNSView({
                 <div className="dns-row-head">
                   <GripVertical size={13} className="drag-handle" aria-hidden />
                   <Globe2 size={15} style={{ color: 'var(--accent)', flex: 'none' }} />
-                  <code className="dns-name">{record.record}</code>
+                  <code className="dns-name">{mask.domain(record.record)}</code>
                   <select
                     aria-label="记录类型"
                     className="select"
@@ -577,11 +579,11 @@ export default function DNSView({
                     解析到
                     {(record.record_type ?? 'A') !== 'AAAA' && (
                       <>
-                        <code>{record.last_ip || '—'}</code>
+                        <code>{record.last_ip ? mask.ip(record.last_ip) : '—'}</code>
                         {record.desired_ip && record.desired_ip !== record.last_ip && (
                           <>
                             <ArrowRight size={11} />
-                            <code className="want">{record.desired_ip}</code>
+                            <code className="want">{mask.ip(record.desired_ip)}</code>
                           </>
                         )}
                       </>
@@ -589,11 +591,11 @@ export default function DNSView({
                     {((record.record_type ?? 'A') === 'AAAA' ||
                       (record.record_type ?? 'A') === 'DUAL') && (
                       <>
-                        <code>{record.last_ipv6 || '无IPv6'}</code>
+                        <code>{record.last_ipv6 ? mask.ip(record.last_ipv6) : '无IPv6'}</code>
                         {record.desired_ipv6 && record.desired_ipv6 !== record.last_ipv6 && (
                           <>
                             <ArrowRight size={11} />
-                            <code className="want">{record.desired_ipv6}</code>
+                            <code className="want">{mask.ip(record.desired_ipv6)}</code>
                           </>
                         )}
                       </>

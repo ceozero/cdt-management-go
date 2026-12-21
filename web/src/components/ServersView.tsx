@@ -10,6 +10,7 @@ import {
   List,
   LoaderCircle,
   MapPin,
+  Network,
   Pencil,
   Plus,
   Power,
@@ -22,9 +23,11 @@ import {
   ShieldAlert,
   Trash2,
   TrendingUp,
+  Undo2,
 } from 'lucide-react'
 import { regionLabel } from '../regions'
 import { IS_GLASS } from '../skin'
+import { useMask } from '../privacy'
 import {
   ownerActionHint,
   ownerBase,
@@ -98,6 +101,8 @@ type Props = {
   /** 全量归属表（含已停用的组员 / 保活）：筛选与归属标签都以它为准 */
   owners: Map<number, Managed>
   busyId: number | null
+  /** 正在刷新状态的实例，与 busyId（开关机）解耦，避免刷新时开关机按钮跟着转圈 */
+  refreshingId: number | null
   billingId: number | null
   probingId?: number | null
   onAdd: () => void
@@ -111,6 +116,9 @@ type Props = {
   onAddToKeepalive: (server: Server) => void
   onBilling: (server: Server) => void
   onReorder: (orderedIds: number[]) => void
+  onReplaceEip: (server: Server) => void
+  onRollbackEip: (server: Server) => void
+  onReleaseOldEip: (server: Server) => void
 }
 
 type ViewMode = 'card' | 'list'
@@ -151,6 +159,7 @@ export default function ServersView({
   servers,
   owners,
   busyId,
+  refreshingId,
   billingId,
   probingId,
   onAdd,
@@ -164,7 +173,11 @@ export default function ServersView({
   onAddToKeepalive,
   onBilling,
   onReorder,
+  onReplaceEip,
+  onRollbackEip,
+  onReleaseOldEip,
 }: Props) {
+  const mask = useMask()
   const [viewMode, setViewMode] = useState<ViewMode>('card')
   // 归属筛选：'all' = 不过滤，其余见 ownerKeyOf
   const [ownerKey, setOwnerKey] = useState<string>('all')
@@ -306,6 +319,7 @@ export default function ServersView({
           servers={visible}
           owners={owners}
           busyId={busyId}
+          refreshingId={refreshingId}
           billingId={billingId}
           probingId={probingId}
           onEdit={onEdit}
@@ -316,6 +330,9 @@ export default function ServersView({
           onAction={onAction}
           onAddToKeepalive={onAddToKeepalive}
           onBilling={onBilling}
+          onReplaceEip={onReplaceEip}
+          onRollbackEip={onRollbackEip}
+          onReleaseOldEip={onReleaseOldEip}
         />
       ) : (
         <div className="server-grid">
@@ -323,9 +340,14 @@ export default function ServersView({
             const running = server.instance_status === 'Running'
             const owner = ownerOf(server)
             const busy = busyId === server.id
+            const refreshing = refreshingId === server.id
             const probing = probingId === server.id
-            const locked = !ownerManualFree(owner)
-            const lockHint = ownerActionHint(owner, running)
+            const eipPending = Boolean(server.eip?.pending)
+            const oldKept = Boolean(server.eip?.old_kept)
+            const locked = eipPending || !ownerManualFree(owner)
+            const lockHint = eipPending
+              ? '正在更换公网 IP，暂不可启停'
+              : ownerActionHint(owner, running)
             const reclaiming = (server.spot_reclaim_at ?? 0) > 0
 
             return (
@@ -372,11 +394,29 @@ export default function ServersView({
                   <div className="actions">
                     <button
                       className="btn ghost icon sm"
+                      title={
+                        eipPending
+                          ? '正在更换 IP（点击查看进度）'
+                          : oldKept
+                            ? '旧 IP 未释放，请先回退或释放旧 IP'
+                            : '一键更换 IP'
+                      }
+                      disabled={oldKept && !eipPending}
+                      onClick={() => onReplaceEip(server)}
+                    >
+                      {eipPending ? (
+                        <LoaderCircle size={13} className="spin" />
+                      ) : (
+                        <Network size={13} />
+                      )}
+                    </button>
+                    <button
+                      className="btn ghost icon sm"
                       title="刷新状态"
-                      disabled={busy}
+                      disabled={refreshing || eipPending}
                       onClick={() => onRefresh(server)}
                     >
-                      {busy ? (
+                      {refreshing ? (
                         <LoaderCircle size={13} className="spin" />
                       ) : (
                         <RefreshCw size={13} />
@@ -397,8 +437,8 @@ export default function ServersView({
 
                 {/* 身份行①：实例 ID 靠左，站点类型靠右 */}
                 <div className="meta-line">
-                  <code style={{ fontSize: 12 }} title={server.instance_id}>
-                    {server.instance_id || '未填实例 ID'}
+                  <code style={{ fontSize: 12 }} title={mask.id(server.instance_id)}>
+                    {server.instance_id ? mask.id(server.instance_id) : '未填实例 ID'}
                   </code>
                   <span
                     className={`site-tag meta-right ${server.site === 'international' ? 'intl' : ''}`}
@@ -410,10 +450,10 @@ export default function ServersView({
                 <div className="meta-line">
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
                     <span className="addr-chip" title="公网 IPv4">
-                      {server.public_ip || '无公网 IP'}
+                      {server.public_ip ? mask.ip(server.public_ip) : '无公网 IP'}
                     </span>
                     {server.ipv6_addr && (
-                      <span className="site-tag" title={`公网 IPv6：${server.ipv6_addr}`}>
+                      <span className="site-tag" title={`公网 IPv6：${mask.ip(server.ipv6_addr)}`}>
                         IPv6
                       </span>
                     )}
@@ -494,12 +534,36 @@ export default function ServersView({
                   <div style={{ fontSize: 12, color: 'var(--muted-soft)' }}>{server.remark}</div>
                 )}
 
+                {oldKept && (
+                  <div className="eip-kept-row">
+                    <span className="eip-kept-text" title={`旧 IP ${mask.ip(server.eip?.old_ip)} 已保留（未释放）`}>
+                      旧 IP {mask.ip(server.eip?.old_ip)} 已保留
+                    </span>
+                    <button
+                      type="button"
+                      className="btn"
+                      title="解绑新 IP 并重新绑回旧 IP"
+                      onClick={() => onRollbackEip(server)}
+                    >
+                      <Undo2 size={12} /> 回退
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      title="释放保留的旧 IP，停止闲置计费"
+                      onClick={() => onReleaseOldEip(server)}
+                    >
+                      <Trash2 size={12} /> 释放
+                    </button>
+                  </div>
+                )}
+
                 {dnsRecords(server.dns_record).length > 0 && (
                   <div className="card-dns-row">
                     {dnsRecords(server.dns_record).map((record) => (
-                      <span className="dns-chip" key={record} title={record}>
+                      <span className="dns-chip" key={record} title={mask.domain(record)}>
                         <Globe2 size={10} />
-                        <span className="dns-chip-text">{record}</span>
+                        <span className="dns-chip-text">{mask.domain(record)}</span>
                       </span>
                     ))}
                   </div>
@@ -553,6 +617,7 @@ function ServerTable({
   servers,
   owners,
   busyId,
+  refreshingId,
   billingId,
   probingId,
   onEdit,
@@ -563,10 +628,14 @@ function ServerTable({
   onAction,
   onAddToKeepalive,
   onBilling,
+  onReplaceEip,
+  onRollbackEip,
+  onReleaseOldEip,
 }: {
   servers: Server[]
   owners: Map<number, Managed>
   busyId: number | null
+  refreshingId: number | null
   billingId: number | null
   probingId?: number | null
   onEdit: (server: Server) => void
@@ -577,7 +646,11 @@ function ServerTable({
   onAction: (server: Server, action: 'start' | 'stop') => void
   onAddToKeepalive: (server: Server) => void
   onBilling: (server: Server) => void
+  onReplaceEip: (server: Server) => void
+  onRollbackEip: (server: Server) => void
+  onReleaseOldEip: (server: Server) => void
 }) {
+  const mask = useMask()
   return (
     <div className="card server-table-card">
       <table className="server-table">
@@ -598,8 +671,11 @@ function ServerTable({
             const running = server.instance_status === 'Running'
             const owner = owners.get(server.id) ?? server.managed ?? null
             const busy = busyId === server.id
+            const refreshing = refreshingId === server.id
             const probing = probingId === server.id
-            const locked = !ownerManualFree(owner)
+            const eipPending = Boolean(server.eip?.pending)
+            const oldKept = Boolean(server.eip?.old_kept)
+            const locked = eipPending || !ownerManualFree(owner)
             const reclaiming = (server.spot_reclaim_at ?? 0) > 0
             return (
               <tr key={server.id}>
@@ -651,8 +727,8 @@ function ServerTable({
                   <div className="server-table-title" title={server.label}>
                     {server.label}
                   </div>
-                  <code className="server-table-sub" title={server.instance_id}>
-                    {server.instance_id || '未填实例 ID'}
+                  <code className="server-table-sub" title={mask.id(server.instance_id)}>
+                    {server.instance_id ? mask.id(server.instance_id) : '未填实例 ID'}
                   </code>
                 </td>
                 <td data-label="站点 / 地域">
@@ -671,18 +747,20 @@ function ServerTable({
                 <td data-label="IP / 域名">
                   <div className="server-table-net">
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                      <span className="addr-chip">{server.public_ip || '—'}</span>
+                      <span className="addr-chip">
+                        {server.public_ip ? mask.ip(server.public_ip) : '—'}
+                      </span>
                       {server.ipv6_addr && (
-                        <span className="site-tag" title={`IPv6：${server.ipv6_addr}`}>
+                        <span className="site-tag" title={`IPv6：${mask.ip(server.ipv6_addr)}`}>
                           IPv6
                         </span>
                       )}
                     </span>
                     <div className="server-table-dns">
                       {dnsRecords(server.dns_record).map((record) => (
-                        <span className="dns-chip" key={record} title={record}>
+                        <span className="dns-chip" key={record} title={mask.domain(record)}>
                           <Globe2 size={10} />
-                          <span className="dns-chip-text">{record}</span>
+                          <span className="dns-chip-text">{mask.domain(record)}</span>
                         </span>
                       ))}
                       {!server.dns_record && <span className="server-table-muted">—</span>}
@@ -713,6 +791,42 @@ function ServerTable({
                 </td>
                 <td data-label="操作">
                   <div className="server-table-actions">
+                    {oldKept && (
+                      <>
+                        <button
+                          className="btn ghost sm"
+                          title={`回退到旧 IP ${mask.ip(server.eip?.old_ip)}`}
+                          onClick={() => onRollbackEip(server)}
+                        >
+                          <Undo2 size={12} /> 回退
+                        </button>
+                        <button
+                          className="btn ghost sm"
+                          title={`释放旧 IP ${mask.ip(server.eip?.old_ip)}`}
+                          onClick={() => onReleaseOldEip(server)}
+                        >
+                          释放
+                        </button>
+                      </>
+                    )}
+                    <button
+                      className="btn ghost icon sm"
+                      title={
+                        eipPending
+                          ? '正在更换 IP（点击查看进度）'
+                          : oldKept
+                            ? '旧 IP 未释放，请先回退或释放旧 IP'
+                            : '一键更换 IP'
+                      }
+                      disabled={oldKept && !eipPending}
+                      onClick={() => onReplaceEip(server)}
+                    >
+                      {eipPending ? (
+                        <LoaderCircle size={13} className="spin" />
+                      ) : (
+                        <Network size={13} />
+                      )}
+                    </button>
                     <button
                       className="btn ghost icon sm"
                       title="流量趋势与预测"
@@ -723,10 +837,14 @@ function ServerTable({
                     <button
                       className="btn ghost icon sm"
                       title="刷新状态"
-                      disabled={busy}
+                      disabled={refreshing || eipPending}
                       onClick={() => onRefresh(server)}
                     >
-                      {busy ? <LoaderCircle size={13} className="spin" /> : <RefreshCw size={13} />}
+                      {refreshing ? (
+                        <LoaderCircle size={13} className="spin" />
+                      ) : (
+                        <RefreshCw size={13} />
+                      )}
                     </button>
                     <button className="btn ghost icon sm" title="编辑" onClick={() => onEdit(server)}>
                       <Pencil size={13} />
@@ -749,7 +867,7 @@ function ServerTable({
                     </button>
                     <button
                       className={`btn sm ${running ? 'danger' : 'primary'}`}
-                      title={ownerActionHint(owner, running)}
+                      title={eipPending ? '正在更换公网 IP，暂不可启停' : ownerActionHint(owner, running)}
                       disabled={locked || busy}
                       onClick={() => onAction(server, running ? 'stop' : 'start')}
                     >

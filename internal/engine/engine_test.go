@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strconv"
@@ -585,5 +586,226 @@ func TestDualStackDNSSyncAAndAAAA(t *testing.T) {
 	row, _ := coord.Store.GetDNSRecord("dual.example.com")
 	if row == nil || row.RecordType != "DUAL" || row.LastIP == "" || row.LastIPv6 == "" {
 		t.Fatalf("expected DUAL DNS record to populate both LastIP and LastIPv6, got %+v", row)
+	}
+}
+
+func TestEIPPreviewOrderedFieldsReplaceKeepOldRollbackReleaseAndBandwidthPackage(t *testing.T) {
+	coord, _, ali, _ := newTestCoordinator(t, time.Date(2026, 4, 17, 10, 0, 0, 0, time.UTC))
+	sid := addMockServer(t, coord, "EIP-HK-Node", "i-eiphk01", "cn-hongkong")
+
+	srv, _ := coord.Store.GetServer(sid, true)
+	_ = ali.StartInstance(*srv)
+	_ = coord.RefreshServerObj(srv, true)
+	oldIP := srv.PublicIP
+	if oldIP == "" {
+		t.Fatal("expected initial mock PublicIP")
+	}
+
+	// Attach initial EIP to a mock CommonBandwidthPackage (1000 Mbps package, 200 Mbps own EIP bandwidth)
+	ali.ConfigureMockInitialBandwidthPackage(*srv, "cbwp-hk001", "1000", "200")
+
+	// Bind a Cloudflare DDNS record to this server so EIP replacement & rollback exercise DNS cutover
+	_ = coord.Store.SetSettings(map[string]string{
+		"ddns_enabled":  "1",
+		"ddns_cf_token": "cf_dry_tok",
+	})
+	cfg, _ := coord.Store.GetSettings()
+	if _, err := coord.AddDNSRecordWithType("eip-node.example.com", "A", cfg); err != nil {
+		t.Fatalf("AddDNSRecordWithType: %v", err)
+	}
+	freshCfg, _ := coord.Store.GetSettings()
+	if _, err := coord.BindDNS("eip-node.example.com", DNSTargetServer, sid, freshCfg); err != nil {
+		t.Fatalf("BindDNS: %v", err)
+	}
+
+	// 1. Preview EIP & verify exact 12-field JSON serialization order
+	prev := coord.PreviewEIP(sid, false)
+	if prob, _ := prev["problem"].(string); prob != "" {
+		t.Fatalf("PreviewEIP unexpected problem: %s", prob)
+	}
+	if prev["bandwidth_package_id"] != "cbwp-hk001" {
+		t.Fatalf("bandwidth_package_id = %v, want cbwp-hk001", prev["bandwidth_package_id"])
+	}
+	fieldsBytes, _ := json.Marshal(prev["fields"])
+	fieldsJSON := string(fieldsBytes)
+	idxFirst := strings.Index(fieldsJSON, `"IP 资源 ID"`)
+	idxPkg := strings.Index(fieldsJSON, `"共享带宽包":"cbwp-hk001"`)
+	idxLast := strings.Index(fieldsJSON, `"共享带宽包带宽":"1000 Mbps"`)
+	if idxFirst < 0 || idxPkg <= idxFirst || idxLast <= idxPkg {
+		t.Fatalf("EIPPreviewFields 12-item order broken: %s", fieldsJSON)
+	}
+
+	// 2. Enqueue EIP replacement with keep_old = true
+	conf, _ := prev["confirmation"].(string)
+	op, err := coord.EnqueueEIP(sid, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", oldIP, conf, true)
+	if err != nil || op["pending"] != true {
+		t.Fatalf("EnqueueEIP failed: (%+v, %v)", op, err)
+	}
+	if !coord.EIPGroupPending([]int64{sid}, nil) {
+		t.Fatal("expected EIPGroupPending=true while job is queued")
+	}
+
+	// Run EIP job to completion
+	if !coord.ProcessOneEIP() {
+		t.Fatal("expected ProcessOneEIP to execute queued job")
+	}
+	stAfter := coord.EIPStatus(sid, 0)
+	newIP, _ := stAfter["new_ip"].(string)
+	if stAfter["pending"] != false || stAfter["old_kept"] != true || stAfter["can_rollback"] != true || stAfter["can_release_old"] != true {
+		t.Fatalf("unexpected finished keep_old EIP status: %+v", stAfter)
+	}
+	if newIP == "" || newIP == oldIP {
+		t.Fatalf("expected distinct newIP, got old=%q new=%q", oldIP, newIP)
+	}
+	srvSwitched, _ := coord.Store.GetServer(sid, false)
+	if srvSwitched.PublicIP != newIP {
+		t.Fatalf("server PublicIP = %q, want %q", srvSwitched.PublicIP, newIP)
+	}
+	dnsAfterSwitch, _ := coord.Store.GetDNSRecord("eip-node.example.com")
+	if dnsAfterSwitch == nil || dnsAfterSwitch.LastIP != newIP {
+		t.Fatalf("expected DNS synced to newIP %q, got %+v", newIP, dnsAfterSwitch)
+	}
+
+	// Starting a second EIP replacement while old IP is still kept MUST be rejected!
+	if _, err := coord.EnqueueEIP(sid, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", newIP, conf, false); err == nil {
+		t.Fatal("expected second EnqueueEIP to be blocked while kept old IP is unhandled")
+	}
+
+	// 3. Rollback to kept old IP (restores oldIP + DNS, removes newIP from bandwidth package & releases newIP)
+	if _, err := coord.RequestEIPRollback(sid); err != nil {
+		t.Fatalf("RequestEIPRollback: %v", err)
+	}
+	if !coord.ProcessOneEIP() {
+		t.Fatal("expected ProcessOneEIP to execute rollback job")
+	}
+	stRolled := coord.EIPStatus(sid, 0)
+	if stRolled["pending"] != false || stRolled["old_kept"] != false {
+		t.Fatalf("unexpected status after rollback: %+v", stRolled)
+	}
+	srvRolled, _ := coord.Store.GetServer(sid, false)
+	if srvRolled.PublicIP != oldIP {
+		t.Fatalf("after rollback server PublicIP = %q, want original %q", srvRolled.PublicIP, oldIP)
+	}
+	dnsAfterRollback, _ := coord.Store.GetDNSRecord("eip-node.example.com")
+	if dnsAfterRollback == nil || dnsAfterRollback.LastIP != oldIP {
+		t.Fatalf("after rollback DNS LastIP = %+v, want %q", dnsAfterRollback, oldIP)
+	}
+
+	// 4. Replace again with keep_old = true, then Release kept old IP
+	prev2 := coord.PreviewEIP(sid, true)
+	conf2, _ := prev2["confirmation"].(string)
+	if _, err := coord.EnqueueEIP(sid, "cccccccccccccccccccccccccccccccc", oldIP, conf2, true); err != nil {
+		t.Fatalf("second EnqueueEIP after rollback: %v", err)
+	}
+	_ = coord.ProcessOneEIP()
+	st2 := coord.EIPStatus(sid, 0)
+	secondNewIP, _ := st2["new_ip"].(string)
+	if st2["old_kept"] != true || secondNewIP == "" {
+		t.Fatalf("expected second keep_old switch to succeed, got %+v", st2)
+	}
+
+	if _, err := coord.RequestEIPReleaseOld(sid); err != nil {
+		t.Fatalf("RequestEIPReleaseOld: %v", err)
+	}
+	if !coord.ProcessOneEIP() {
+		t.Fatal("expected ProcessOneEIP to execute release_old job")
+	}
+	stReleased := coord.EIPStatus(sid, 0)
+	if stReleased["pending"] != false || stReleased["old_kept"] != false {
+		t.Fatalf("expected old_kept=false after release_old, got %+v", stReleased)
+	}
+	srvFinal, _ := coord.Store.GetServer(sid, false)
+	if srvFinal.PublicIP != secondNewIP {
+		t.Fatalf("after release_old server PublicIP = %q, want %q", srvFinal.PublicIP, secondNewIP)
+	}
+}
+
+func TestEIPRollbackMidDetachRecoveryAndDualStackDNS(t *testing.T) {
+	coord, clk, ali, _ := newTestCoordinator(t, time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC))
+	sid := addMockServer(t, coord, "SG-EIP-Dual", "i-sgeipdual01", "ap-southeast-1")
+	srv, _ := coord.Store.GetServer(sid, true)
+	_ = ali.StartInstance(*srv)
+	if err := coord.RefreshServerObj(srv, true); err != nil {
+		t.Fatalf("RefreshServerObj: %v", err)
+	}
+	oldIP := srv.PublicIP
+	_ = coord.Store.SetSettings(map[string]string{
+		"ddns_enabled":  "1",
+		"ddns_cf_token": "cf_dry_tok",
+	})
+	cfg, _ := coord.Store.GetSettings()
+
+	// Register a DUAL record (with existing IPv6) and a pure AAAA record bound to the same server
+	_, _ = coord.AddDNSRecordWithType("dual-eip.example.com", "DUAL", cfg)
+	_ = coord.Store.BindDNSRecord("dual-eip.example.com", "server", sid)
+	_ = coord.Store.SetDNSStateFull("dual-eip.example.com", oldIP, "2001:db8::1", "✅ 已同步", nil)
+
+	_, _ = coord.AddDNSRecordWithType("v6only-eip.example.com", "AAAA", cfg)
+	_ = coord.Store.BindDNSRecord("v6only-eip.example.com", "server", sid)
+	_ = coord.Store.SetDNSStateFull("v6only-eip.example.com", "", "2001:db8::1", "✅ 已同步", nil)
+
+	// 1. Replace with keep_old = true
+	prev := coord.PreviewEIP(sid, false)
+	conf, _ := prev["confirmation"].(string)
+	if _, err := coord.EnqueueEIP(sid, "dddddddddddddddddddddddddddddddd", oldIP, conf, true); err != nil {
+		t.Fatalf("EnqueueEIP: %v", err)
+	}
+	if !coord.ProcessOneEIP() {
+		t.Fatal("expected ProcessOneEIP to run")
+	}
+	stAfter := coord.EIPStatus(sid, 0)
+	newIP, _ := stAfter["new_ip"].(string)
+	if stAfter["warning"] != "" {
+		t.Fatalf("pure AAAA record should be skipped without warning, got warning=%q", stAfter["warning"])
+	}
+	dualRec, _ := coord.Store.GetDNSRecord("dual-eip.example.com")
+	if dualRec == nil || dualRec.LastIP != newIP || dualRec.LastIPv6 != "2001:db8::1" {
+		t.Fatalf("DUAL record should preserve LastIPv6 and update LastIP=%q, got %+v", newIP, dualRec)
+	}
+
+	// 2. Simulate crash mid-rollback: enqueue rollback, manually detach newIP + mark CutStarted=true, then run ProcessOneEIP
+	if _, err := coord.RequestEIPRollback(sid); err != nil {
+		t.Fatalf("RequestEIPRollback: %v", err)
+	}
+	rbJob, err := coord.Store.GetEIPJobForServer(sid, 0)
+	if err != nil || rbJob == nil {
+		t.Fatalf("GetEIPJobForServer: %v", err)
+	}
+	srvFresh, _ := coord.Store.GetServer(sid, true)
+	if err := coord.Aliyun.UnassociateEIP(*srvFresh, rbJob.Data.NewID, "sim-crash-detach"); err != nil {
+		t.Fatalf("simulate detach before crash: %v", err)
+	}
+	rbJob.Data.CutStarted = true
+	rbJob.Data.Pending = "attach"
+	rbJob.Data.PendingSince = clk.Unix()
+	if err := coord.Store.SaveEIPJob(rbJob); err != nil {
+		t.Fatalf("SaveEIPJob: %v", err)
+	}
+
+	// Resume rollback MUST succeed instead of aborting with "新 IP 当前未绑定"!
+	if !coord.ProcessOneEIP() {
+		t.Fatal("expected ProcessOneEIP to resume mid-detach rollback")
+	}
+	rbStatus := coord.EIPStatus(sid, 0)
+	if rbStatus["pending"] != false || rbStatus["old_kept"] != false {
+		t.Fatalf("expected resumed rollback to finish cleanly, got %+v", rbStatus)
+	}
+	srvRecovered, _ := coord.Store.GetServer(sid, false)
+	if srvRecovered.PublicIP != oldIP {
+		t.Fatalf("expected server PublicIP recovered to %q, got %q", oldIP, srvRecovered.PublicIP)
+	}
+	dualRecovered, _ := coord.Store.GetDNSRecord("dual-eip.example.com")
+	if dualRecovered == nil || dualRecovered.LastIP != oldIP || dualRecovered.LastIPv6 != "2001:db8::1" {
+		t.Fatalf("expected DUAL record restored to %q with IPv6 intact, got %+v", oldIP, dualRecovered)
+	}
+
+	// 3. Verify rollback_cleanup does NOT block patrol (critical=true)
+	rbJob.Stage = "rollback_cleanup"
+	_ = coord.Store.SaveEIPJob(rbJob)
+	if coord.Store.ListEIPPendingServerIDs(true)[sid] {
+		t.Fatal("rollback_cleanup must NOT block critical patrol")
+	}
+	if !coord.Store.ListEIPPendingServerIDs(false)[sid] {
+		t.Fatal("rollback_cleanup must still appear in non-critical pending set")
 	}
 }

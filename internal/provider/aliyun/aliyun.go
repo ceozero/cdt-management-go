@@ -32,6 +32,7 @@ const (
 	CDTRegion  = "cn-hongkong"
 	CDTVersion = "2021-08-13"
 	ECSVersion = "2014-05-26"
+	VPCVersion = "2016-04-28"
 	BSSVersion = "2017-12-14"
 	BalanceTTL = 6 * 3600
 )
@@ -76,6 +77,8 @@ type Error struct {
 	Kind    string // "stock" | "auth" | "throttle" | "transient" | "other" | ""
 	Code    string
 	Host    string
+	Status  int
+	AKTail  string
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -87,6 +90,8 @@ type InstanceInfo struct {
 	IPv6Addr      string
 	RegionID      string
 	SpotReclaimAt int64
+	EIPID         string
+	EIPDetachable bool
 }
 
 type DiscoveredInstance struct {
@@ -145,6 +150,15 @@ type Client interface {
 	StopInstance(srv store.Server, mode string, fallback bool) (string, error)
 	GetAccountBalance(srv store.Server, force bool) (BalanceSnapshot, error)
 	GetInstanceBill(srv store.Server, cycle string) (BillSnapshot, error)
+	DescribeEIP(srv store.Server, allocationID, name string) (map[string]any, error)
+	DescribeEIPAddress(srv store.Server, ip string, timeout time.Duration) (map[string]any, error)
+	AllocateEIP(srv store.Server, profile map[string]string, name, token string) (string, error)
+	AssociateEIP(srv store.Server, allocationID, token string) error
+	UnassociateEIP(srv store.Server, allocationID, token string) error
+	ReleaseEIP(srv store.Server, allocationID string) error
+	DescribeBandwidthPackage(srv store.Server, packageID string) (map[string]any, error)
+	AddBandwidthPackageIP(srv store.Server, packageID, allocationID, token string) error
+	RemoveBandwidthPackageIP(srv store.Server, packageID, allocationID, token string) error
 }
 
 func ClassifyError(err error) string {
@@ -182,6 +196,10 @@ func BriefError(err error) string {
 	if err == nil {
 		return ""
 	}
+	var eipErr *EIPRequestError
+	if errors.As(err, &eipErr) && eipErr.Message != "" {
+		return clipRunes(Redact(eipErr.Message), 180)
+	}
 	text := err.Error()
 	low := strings.ToLower(text)
 	host := ""
@@ -206,6 +224,13 @@ func BriefError(err error) string {
 			return fmt.Sprintf("连接超时（%s）", host)
 		}
 		return "连接超时"
+	}
+	if errors.As(err, &ae) && strings.EqualFold(ae.Code, "Forbidden.RAM") && ae.AKTail != "" {
+		msg := fmt.Sprintf("鉴权失败（AK 尾号 %s 无权限）", ae.AKTail)
+		if ae.Message != "" {
+			msg += "：" + ae.Message
+		}
+		return clipRunes(Redact(msg), 160)
 	}
 	if containsAny(low, authErrorHints) {
 		return "鉴权失败（AccessKey 无效或无权限）"
@@ -254,6 +279,7 @@ type MockState struct {
 	PendingUntil  float64
 	TargetStatus  string
 	SpotReclaimAt int64
+	EIPs          map[string]map[string]any
 }
 
 type mockState = MockState
@@ -483,11 +509,17 @@ func (c *RPCClient) doRPC(srv store.Server, domain, region, version, action stri
 		code, _ := data["Code"].(string)
 		msg, _ := data["Message"].(string)
 		full := fmt.Sprintf("%s %s", code, msg)
+		akTail := ""
+		if ak := strings.TrimSpace(srv.AccessKeyID); len(ak) >= 4 {
+			akTail = ak[len(ak)-4:]
+		}
 		return nil, &Error{
 			Code:    code,
 			Message: msg,
 			Kind:    ClassifyError(errors.New(full)),
 			Host:    domain,
+			Status:  resp.StatusCode,
+			AKTail:  akTail,
 		}
 	}
 	return data, nil
@@ -590,8 +622,18 @@ func (c *RPCClient) GetTrafficGB(srv store.Server) (*float64, error) {
 // ---------------------------------------------------------------------------
 
 func extractInstanceNetworkAndLocks(inst map[string]any) (pubIP string, ipv6 string, lockedRecycling bool) {
+	pubIP, ipv6, lockedRecycling, _, _ = extractInstanceNetworkEIPAndLocks(inst)
+	return pubIP, ipv6, lockedRecycling
+}
+
+func extractInstanceNetworkEIPAndLocks(inst map[string]any) (pubIP string, ipv6 string, lockedRecycling bool, eipID string, eipDetachable bool) {
+	eipDetachable = true
 	if eip, ok := inst["EipAddress"].(map[string]any); ok {
 		pubIP, _ = eip["IpAddress"].(string)
+		eipID, _ = eip["AllocationId"].(string)
+		if unassoc, exists := eip["IsSupportUnassociate"]; exists && unassoc != nil {
+			eipDetachable = !strings.EqualFold(strings.TrimSpace(fmt.Sprint(unassoc)), "false")
+		}
 	}
 	if strings.TrimSpace(pubIP) == "" {
 		if pubObj, ok := inst["PublicIpAddress"].(map[string]any); ok {
@@ -629,7 +671,7 @@ func extractInstanceNetworkAndLocks(inst map[string]any) (pubIP string, ipv6 str
 			}
 		}
 	}
-	return strings.TrimSpace(pubIP), strings.TrimSpace(ipv6), lockedRecycling
+	return strings.TrimSpace(pubIP), strings.TrimSpace(ipv6), lockedRecycling, strings.TrimSpace(eipID), eipDetachable
 }
 
 func (c *RPCClient) GetInstance(srv store.Server) (InstanceInfo, error) {
@@ -637,6 +679,7 @@ func (c *RPCClient) GetInstance(srv store.Server) (InstanceInfo, error) {
 		c.mockMu.Lock()
 		st := c.ensureMockLocked(srv)
 		c.advanceMockLocked(st)
+		eipID := c.mockInstanceEIPLocked(srv, st)
 		ip := st.PublicIP
 		ip6 := st.IPv6Addr
 		if strings.HasPrefix(st.Status, "Stop") {
@@ -649,6 +692,8 @@ func (c *RPCClient) GetInstance(srv store.Server) (InstanceInfo, error) {
 			IPv6Addr:      ip6,
 			RegionID:      srv.RegionID,
 			SpotReclaimAt: st.SpotReclaimAt,
+			EIPID:         eipID,
+			EIPDetachable: true,
 		}
 		c.mockMu.Unlock()
 		return info, nil
@@ -680,7 +725,7 @@ func (c *RPCClient) GetInstance(srv store.Server) (InstanceInfo, error) {
 	if strings.TrimSpace(regionID) == "" {
 		regionID, _ = inst["ZoneId"].(string)
 	}
-	pubIP, ipv6, recycling := extractInstanceNetworkAndLocks(inst)
+	pubIP, ipv6, recycling, eipID, eipDetachable := extractInstanceNetworkEIPAndLocks(inst)
 	var reclaimAt int64
 	if recycling {
 		reclaimAt = c.Clk.Unix() + 60
@@ -693,6 +738,8 @@ func (c *RPCClient) GetInstance(srv store.Server) (InstanceInfo, error) {
 		IPv6Addr:      ipv6,
 		RegionID:      strings.TrimSpace(regionID),
 		SpotReclaimAt: reclaimAt,
+		EIPID:         eipID,
+		EIPDetachable: eipDetachable,
 	}, nil
 }
 

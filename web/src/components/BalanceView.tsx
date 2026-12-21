@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import type { BalanceGroup } from '../types'
 import { IS_GLASS } from '../skin'
+import { useMask } from '../privacy'
 import { currentTs } from '../time'
 import { Badge, Empty, Meter, statusLabel, statusTone } from './ui'
 
@@ -67,6 +68,7 @@ export default function BalanceView({
   onDelete,
   onSwitch,
 }: Props) {
+  const mask = useMask()
   const [, setTick] = useState(0)
   useEffect(() => {
     const timer = window.setInterval(() => setTick((value) => value + 1), 1000)
@@ -179,7 +181,7 @@ export default function BalanceView({
                       DDNS
                       <span className="dns-chip">
                         <Globe2 size={10} />
-                        <span className="dns-chip-text">{group.ddns_record}</span>
+                        <span className="dns-chip-text">{mask.domain(group.ddns_record)}</span>
                       </span>
                     </span>
                   )}
@@ -210,14 +212,14 @@ export default function BalanceView({
                           <Badge tone={statusTone(member.instance_status)}>
                             {statusLabel(member.instance_status, '')}
                           </Badge>
-                          <code>{member.instance_id || '未填实例'}</code>
+                          <code>{member.instance_id ? mask.id(member.instance_id) : '未填实例'}</code>
                         </div>
                       </div>
                       <div className="slot-side">
                         {member.is_duty && <span className="duty-tag duty-tag-balance">当班</span>}
                         <div className="slot-ip">
                           <span className="addr-chip" title="公网 IP">
-                            {member.public_ip || '无公网 IP'}
+                            {member.public_ip ? mask.ip(member.public_ip) : '无公网 IP'}
                           </span>
                         </div>
                         <Meter

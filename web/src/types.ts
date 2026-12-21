@@ -74,6 +74,7 @@ export type Server = {
   id: number
   label: string
   access_key_masked: string
+  access_key_id_masked?: string
   region_id: string
   site: SiteType
   instance_id: string
@@ -104,6 +105,45 @@ export type Server = {
   spot_reclaim_at?: number
   /** 绑定的 DNS 域名；空串 = 没占任何记录 */
   dns_record?: string
+  /** 最近一条更换 IP 的任务；没有记录时为 null */
+  eip?: EipState | null
+}
+
+/** 实例摘要里的 IP 任务状态 */
+export type EipState = {
+  /** 正在执行：卡片禁用启停，避免在切换窗口里动这台实例 */
+  pending: boolean
+  stage: string
+  old_ip: string
+  new_ip: string
+  /** 旧 IP 还留在账号里：卡片上给「回退 / 释放」两个入口 */
+  old_kept: boolean
+}
+
+/** 更换 IP 的预览：一次阿里云调用换来的当前配置 + 与这次确认绑定的校验值 */
+export type EipPreview = {
+  old_ip: string
+  fields: Record<string, string>
+  confirmation: string
+  problem: string
+  bandwidth_package_id: string
+  cached: boolean
+}
+
+/** 更换 IP 的任务快照 */
+export type EipOperation = {
+  event: EventItem | null
+  old_ip: string
+  new_ip: string
+  reason: string
+  warning: string
+  pending: boolean
+  dry_run: boolean
+  keep_old: boolean
+  old_kept: boolean
+  can_rollback: boolean
+  can_release_old: boolean
+  stage: string
 }
 
 export type TrafficSamplePoint = {
@@ -293,6 +333,7 @@ export type Overview = {
     telegram: boolean
     email: boolean
     webhook: boolean
+    bark?: boolean
   }
   events: EventItem[]
 }
@@ -307,7 +348,9 @@ export type Settings = {
   admin_username: string
   theme: ThemeMode
   skin: SkinMode
+  privacy_mask?: boolean
   timezone: string
+  public_url?: string
   traffic_threshold_pct: string
   reconcile_interval: string
   reconcile_offset: string
@@ -324,6 +367,10 @@ export type Settings = {
   notify_on_limit_stop: boolean
   notify_on_error: boolean
   notify_on_keepalive: boolean
+  notify_on_login?: boolean
+  totp_enabled?: boolean
+  totp_recovery_remaining?: number
+  last_login_ip?: string
   notify_on_spike?: boolean
   notify_on_billing_alert?: boolean
   traffic_spike_gb_ph?: string
@@ -367,6 +414,15 @@ export type Settings = {
     method: string
     headers_configured: boolean
     body: string
+  }
+  bark?: {
+    enabled: boolean
+    url: string
+    device_key_configured: boolean
+    group: string
+    sound: string
+    basic_username: string
+    basic_password_configured: boolean
   }
   channels: string[]
   sdk_ready: boolean

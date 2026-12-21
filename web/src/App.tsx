@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
+  Eye,
+  EyeOff,
   Gauge,
   Globe2,
   HeartPulse,
@@ -28,6 +30,8 @@ import type {
 import Auth from './components/Auth'
 import DashboardView from './components/DashboardView'
 import KeepaliveView from './components/KeepaliveView'
+import EipActionDialog from './components/EipActionDialog'
+import EipDialog from './components/EipDialog'
 import KeepaliveDialog from './components/KeepaliveDialog'
 import ServersView from './components/ServersView'
 import ShiftView from './components/ShiftView'
@@ -44,6 +48,7 @@ import { Badge, Modal, OwnerIcon } from './components/ui'
 import { ownerIcon, ownerLabel, ownerTone } from './owners'
 import { syncClock } from './time'
 import { applyTheme, watchSystemTheme } from './theme'
+import { PrivacyProvider, maskDomain, maskInstanceId } from './privacy'
 import { IS_GLASS } from './skin'
 
 type Phase = 'loading' | 'setup' | 'login' | 'ready' | 'fatal'
@@ -159,10 +164,14 @@ export default function App() {
   const [fatal, setFatal] = useState('')
   const [toasts, setToasts] = useState<Toast[]>([])
   const [busyServer, setBusyServer] = useState<number | null>(null)
+  const [refreshingServer, setRefreshingServer] = useState<number | null>(null)
   const [billingServer, setBillingServer] = useState<number | null>(null)
   const [probingServer, setProbingServer] = useState<number | null>(null)
   const [discoverOpen, setDiscoverOpen] = useState(false)
   const [trafficServer, setTrafficServer] = useState<Server | null>(null)
+  const [eipDialog, setEipDialog] = useState<{ server: Server } | null>(null)
+  const [eipAction, setEipAction] = useState<{ server: Server; action: 'rollback' | 'release' } | null>(null)
+  const [privacyMode, setPrivacyMode] = useState(false)
   const [busyGroup, setBusyGroup] = useState<number | null>(null)
   const [serverDialog, setServerDialog] = useState<{ open: boolean; server: Server | null }>({
     open: false,
@@ -225,6 +234,7 @@ export default function App() {
     if (settingsResult.status === 'fulfilled') {
       settingsRef.current = settingsResult.value
       setSettings(settingsResult.value)
+      setPrivacyMode(Boolean(settingsResult.value.privacy_mask))
     } else if (!settingsRef.current) {
       // 一次都没成功过：页脚的同步间隔、SDK 状态都没有来源，这时报错比空着诚实
       throw settingsResult.reason
@@ -414,7 +424,7 @@ export default function App() {
   }
 
   async function refreshServer(serverId: number) {
-    setBusyServer(serverId)
+    setRefreshingServer(serverId)
     try {
       await post(`/api/v1/servers/${serverId}/refresh`)
       await loadAll()
@@ -422,8 +432,16 @@ export default function App() {
     } catch (error) {
       toast(error instanceof Error ? error.message : '刷新失败', 'error')
     } finally {
-      setBusyServer(null)
+      setRefreshingServer(null)
     }
+  }
+
+  function togglePrivacy() {
+    const next = !privacyMode
+    setPrivacyMode(next)
+    void post('/api/v1/settings', { privacy_mask: next }).catch(() => {
+      /* local toggle still works even if persistence fails */
+    })
   }
 
   async function probeServer(server: Server) {
@@ -633,7 +651,8 @@ export default function App() {
       )
       await loadAll()
       const ok = (result?.status ?? '').startsWith('✅')
-      toast(`${record}：${result?.status ?? '已处理'}${result?.detail && !ok ? `（${result.detail}）` : ''}`,
+      const shown = privacyMode ? maskDomain(record) : record
+      toast(`${shown}：${result?.status ?? '已处理'}${result?.detail && !ok ? `（${result.detail}）` : ''}`,
         ok ? 'success' : 'info')
     } catch (error) {
       toast(error instanceof Error ? error.message : '同步失败', 'error')
@@ -660,7 +679,7 @@ export default function App() {
           failed.length === 0
             ? `${items.length} 条记录已同步`
             : `${items.length - failed.length} 条成功，${failed.length} 条失败：${failed
-                .map((item) => item.record)
+                .map((item) => (privacyMode ? maskDomain(item.record) : item.record))
                 .join('、')}`,
           failed.length === 0 ? 'success' : 'error',
         )
@@ -677,7 +696,7 @@ export default function App() {
     try {
       await post('/api/v1/dns/records', { record: name, record_type: recordType })
       await loadAll()
-      toast(`已添加 ${name}`, 'success')
+      toast(`已添加 ${privacyMode ? maskDomain(name) : name}`, 'success')
       return true
     } catch (error) {
       toast(error instanceof Error ? error.message : '添加失败', 'error')
@@ -695,7 +714,7 @@ export default function App() {
       )
       await loadAll()
       toast(
-        `${record} 已切换为 ${recordType === 'DUAL' ? '双栈 A+AAAA' : recordType} 记录`,
+        `${privacyMode ? maskDomain(record) : record} 已切换为 ${recordType === 'DUAL' ? '双栈 A+AAAA' : recordType} 记录`,
         'success',
       )
     } catch (error) {
@@ -708,7 +727,7 @@ export default function App() {
   function removeDnsRecord(record: string) {
     setConfirmBox({
       title: '删除记录名',
-      message: `确定删除「${record}」？`,
+      message: `确定删除「${privacyMode ? maskDomain(record) : record}」？`,
       hint: '只从本机列表里移除，Cloudflare 上的 DNS 记录不会被删；如果它绑了机器，绑定会一并解除。',
       confirmText: '删除记录名',
       failText: '删除失败',
@@ -855,6 +874,7 @@ export default function App() {
   }
 
   return (
+    <PrivacyProvider masked={privacyMode}>
     <div className="app-shell">
       <aside className="sidebar">
         <button
@@ -884,6 +904,15 @@ export default function App() {
         </nav>
 
         <div className="sidebar-foot">
+          <button
+            type="button"
+            className={`nav-item${privacyMode ? ' on' : ''}`}
+            title={privacyMode ? '已开启隐私打码（点击恢复显示）' : '开启全站隐私打码（截图脱敏）'}
+            onClick={togglePrivacy}
+          >
+            {privacyMode ? <EyeOff size={15} /> : <Eye size={15} />}
+            <span className="nav-text">{privacyMode ? '取消打码' : '隐私打码'}</span>
+          </button>
           <button
             className={`nav-item${view === 'settings' ? ' on' : ''}`}
             onClick={() => goTo('settings')}
@@ -915,6 +944,7 @@ export default function App() {
             servers={overview.servers}
             groupedIds={groupedIds}
             busyId={busyServer}
+            refreshingId={refreshingServer}
             togglingId={busyKeepalive}
             onAdd={() => setKeepalivePicker(true)}
             onToggle={toggleKeepalive}
@@ -955,6 +985,7 @@ export default function App() {
             servers={overview.servers}
             owners={owners}
             busyId={busyServer}
+            refreshingId={refreshingServer}
             billingId={billingServer}
             probingId={probingServer}
             onAdd={() => setServerDialog({ open: true, server: null })}
@@ -967,6 +998,9 @@ export default function App() {
             onAction={(server, action) => serverAction(server.id, action)}
             onBilling={serverBilling}
             onReorder={reorderServers}
+            onReplaceEip={(server) => setEipDialog({ server })}
+            onRollbackEip={(server) => setEipAction({ server, action: 'rollback' })}
+            onReleaseOldEip={(server) => setEipAction({ server, action: 'release' })}
             onAddToKeepalive={(server) => {
               if (keepaliveIds.has(server.id)) {
                 toast('这台已经在单机保活里了', 'info')
@@ -1072,6 +1106,29 @@ export default function App() {
         />
       )}
 
+      {eipDialog && (
+        <EipDialog
+          server={eipDialog.server}
+          onClose={() => setEipDialog(null)}
+          onDone={(message) => {
+            setEipDialog(null)
+            void refreshAfterSave(message)
+          }}
+        />
+      )}
+
+      {eipAction && (
+        <EipActionDialog
+          server={eipAction.server}
+          action={eipAction.action}
+          onClose={() => setEipAction(null)}
+          onDone={(message) => {
+            setEipAction(null)
+            void refreshAfterSave(message)
+          }}
+        />
+      )}
+
       {groupDialog.open && (
         <GroupDialog
           group={groupDialog.group}
@@ -1141,7 +1198,13 @@ export default function App() {
                   >
                     <span className="server-pick-main">
                       <span className="server-pick-name">{server.label}</span>
-                      <code className="server-pick-id">{server.instance_id || '未填实例 ID'}</code>
+                      <code className="server-pick-id">
+                        {server.instance_id
+                          ? privacyMode
+                            ? maskInstanceId(server.instance_id)
+                            : server.instance_id
+                          : '未填实例 ID'}
+                      </code>
                     </span>
                     <span
                       className={`owner-tag ${ownerTone(display)}${display && !display.active ? ' paused' : ''}`}
@@ -1190,5 +1253,6 @@ export default function App() {
         ))}
       </div>
     </div>
+    </PrivacyProvider>
   )
 }

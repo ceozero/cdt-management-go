@@ -232,3 +232,28 @@ func TestDiscoverSpotInterruptionAndBalanceSingleflight(t *testing.T) {
 		t.Fatalf("expected singleflight to coalesce 8 concurrent QueryAccountBalance calls into 1, got %d", got)
 	}
 }
+
+func TestForbiddenRAMAkTailDiagnostic(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC))
+	cli := NewClient(5, false, 0, clk)
+	cli.HTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return jsonResp(403, `{"Code":"Forbidden.RAM","Message":"User not authorized to operate on the specified resource, or this API doesn't support RAM."}`), nil
+	})}
+	srv := store.Server{
+		InstanceID:      "i-hkram01",
+		RegionID:        "cn-hongkong",
+		AccessKeyID:     "LTAI5tPrefixAbcd9876",
+		AccessKeySecret: "SuperSecretSKValue123",
+	}
+	_, err := cli.GetInstance(srv)
+	if err == nil {
+		t.Fatal("expected Forbidden.RAM error")
+	}
+	msg := BriefError(err)
+	if !strings.Contains(msg, "AK 尾号 9876") || !strings.Contains(msg, "User not authorized") {
+		t.Fatalf("expected AK tail 9876 and RAM detail in BriefError, got %q", msg)
+	}
+	if strings.Contains(msg, "LTAI5tPrefix") || strings.Contains(msg, "SuperSecretSKValue123") {
+		t.Fatalf("BriefError leaked full AK or SK: %q", msg)
+	}
+}

@@ -311,7 +311,11 @@ export default function ServerDialog({
               className="input mono"
               value={form.access_key_id}
               onChange={(event) => update('access_key_id', event.target.value)}
-              placeholder={editing ? server?.access_key_masked || '留空不修改' : 'LTAI5t…'}
+              placeholder={
+                editing
+                  ? server?.access_key_id_masked || server?.access_key_masked || '留空不修改'
+                  : 'LTAI5t…'
+              }
               autoComplete="off"
             />
           </div>
@@ -327,7 +331,13 @@ export default function ServerDialog({
               type="password"
               value={form.access_key_secret}
               onChange={(event) => update('access_key_secret', event.target.value)}
-              placeholder={editing ? '留空不修改' : '填写 AccessKey Secret'}
+              placeholder={
+                editing
+                  ? server?.secret_configured
+                    ? '已配置，留空沿用'
+                    : '留空不修改'
+                  : '填写 AccessKey Secret'
+              }
               autoComplete="new-password"
             />
           </div>

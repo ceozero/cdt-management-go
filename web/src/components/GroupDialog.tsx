@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ArrowDown, ArrowUp, Divide, GripVertical, Plus, Repeat, Trash2, TriangleAlert } from 'lucide-react'
 import { api, post, SLOW_TIMEOUT_MS } from '../api'
+import { useMask } from '../privacy'
 import type { Server, ShiftGroup } from '../types'
 import { Modal, Segmented, Switch } from './ui'
 import ServerPicker from './ServerPicker'
@@ -130,6 +131,7 @@ export default function GroupDialog({
   onSaved,
   onKeepaliveCleared,
 }: Props) {
+  const mask = useMask()
   const editing = Boolean(group && group.id)
   const [name, setName] = useState(group?.name ?? '联合换班')
   const [enabled, setEnabled] = useState(group?.enabled ?? true)
@@ -680,7 +682,7 @@ export default function GroupDialog({
           <option value="">不绑定 —— 换班时不改任何域名</option>
           {recordOptions.map((item) => (
             <option key={item} value={item}>
-              {item}
+              {mask.domain(item)}
             </option>
           ))}
         </select>

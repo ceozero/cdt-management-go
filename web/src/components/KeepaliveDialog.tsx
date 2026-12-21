@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { HeartPulse, TriangleAlert } from 'lucide-react'
 import { post } from '../api'
+import { useMask } from '../privacy'
 import type { Keepalive, Server } from '../types'
 import { Modal, Segmented, Switch } from './ui'
 
@@ -26,6 +27,7 @@ const MODE_OPTIONS: { value: 'all' | 'custom'; label: string }[] = [
  * 误导成「必须填」。
  */
 export default function KeepaliveDialog({ server, item, onClose, onSaved }: Props) {
+  const mask = useMask()
   const editing = Boolean(item?.id)
   const target = (item ?? server) as { label?: string; instance_id?: string } | null
   const [enabled, setEnabled] = useState(item ? item.enabled : true)
@@ -129,7 +131,9 @@ export default function KeepaliveDialog({ server, item, onClose, onSaved }: Prop
         <label>实例</label>
         <div className="meta-line" style={{ marginTop: 0 }}>
           <strong style={{ fontSize: 13 }}>{target?.label || '未知实例'}</strong>
-          <code style={{ marginLeft: 8 }}>{target?.instance_id || '未填实例 ID'}</code>
+          <code style={{ marginLeft: 8 }}>
+            {target?.instance_id ? mask.id(target.instance_id) : '未填实例 ID'}
+          </code>
         </div>
         <div className="hint">机器固定不可改；要换机器就移出保活后重新添加。</div>
       </div>

@@ -207,12 +207,16 @@ CREATE INDEX IF NOT EXISTS idx_samples_server_ts ON traffic_samples(server_id, t
 `
 
 var SensitiveSettingKeys = map[string]bool{
-	"admin_password":       true,
-	"ddns_cf_token":        true,
-	"ddns_cf_key":          true,
-	"notify_tg_token":      true,
-	"notify_mail_password": true,
-	"notify_wh_headers":    true,
+	"admin_password":             true,
+	"totp_secret":                true,
+	"totp_recovery_codes":        true,
+	"ddns_cf_token":              true,
+	"ddns_cf_key":                true,
+	"notify_tg_token":            true,
+	"notify_mail_password":       true,
+	"notify_wh_headers":          true,
+	"notify_bark_device_key":     true,
+	"notify_bark_basic_password": true,
 }
 
 func DefaultSettings(defaultReconcileInterval int) map[string]string {
@@ -220,66 +224,81 @@ func DefaultSettings(defaultReconcileInterval int) map[string]string {
 		defaultReconcileInterval = 60
 	}
 	return map[string]string{
-		"admin_username":          "",
-		"admin_password":          "",
-		"initialized":             "0",
-		"session_epoch":           "0",
-		"theme":                   "system",
-		"skin":                    "classic",
-		"timezone":                "Asia/Shanghai",
-		"traffic_threshold_pct":   "90",
-		"reconcile_interval":      strconv.Itoa(defaultReconcileInterval),
-		"reconcile_offset":        "0",
-		"billing_enabled":         "1",
-		"billing_interval":        "600",
-		"daily_report_enabled":    "1",
-		"daily_report_time":       "23:58",
-		"notify_on_shift":         "1",
-		"notify_on_failover":      "1",
-		"notify_on_balance":       "1",
-		"notify_on_balance_error": "1",
-		"notify_on_recovery":      "1",
-		"notify_on_breaker":       "1",
-		"notify_on_limit_stop":    "1",
-		"notify_on_error":         "1",
-		"notify_on_keepalive":     "1",
-		"notify_on_spike":         "1",
-		"notify_on_billing_alert": "1",
-		"traffic_spike_gb_ph":     "0",
-		"preempt_advance_switch":  "1",
-		"billing_low_balance_cny": "0",
-		"billing_low_balance_usd": "0",
-		"billing_cost_limit":      "0",
-		"ddns_enabled":            "0",
-		"ddns_provider":           "cloudflare",
-		"ddns_cf_auth_mode":       "token",
-		"ddns_cf_token":           "",
-		"ddns_cf_email":           "",
-		"ddns_cf_key":             "",
-		"ddns_zone_id":            "",
-		"ddns_records":            "[]",
-		"ddns_record":             "",
-		"ddns_ttl":                "60",
-		"ddns_proxied":            "0",
-		"ddns_last_ip":            "",
-		"ddns_last_status":         "",
-		"ddns_last_at":            "0",
-		"notify_tg_enabled":       "0",
-		"notify_tg_token":         "",
-		"notify_tg_chat_id":       "",
-		"notify_tg_proxy":         "",
-		"notify_mail_enabled":     "0",
-		"notify_mail_host":        "",
-		"notify_mail_port":        "465",
-		"notify_mail_security":    "ssl",
-		"notify_mail_username":    "",
-		"notify_mail_password":    "",
-		"notify_mail_to":          "",
-		"notify_wh_enabled":       "0",
-		"notify_wh_url":           "",
-		"notify_wh_method":        "POST",
-		"notify_wh_headers":       "",
-		"notify_wh_body":          "",
+		"admin_username":             "",
+		"admin_password":             "",
+		"initialized":                "0",
+		"session_epoch":              "0",
+		"totp_enabled":               "0",
+		"totp_secret":                "",
+		"totp_recovery_codes":        "",
+		"totp_last_step":             "",
+		"last_login_ip":              "",
+		"theme":                      "system",
+		"skin":                       "classic",
+		"privacy_mask":               "0",
+		"timezone":                   "Asia/Shanghai",
+		"public_url":                 "",
+		"traffic_threshold_pct":      "90",
+		"reconcile_interval":         strconv.Itoa(defaultReconcileInterval),
+		"reconcile_offset":           "0",
+		"billing_enabled":            "1",
+		"billing_interval":           "600",
+		"daily_report_enabled":       "1",
+		"daily_report_time":          "23:58",
+		"notify_on_shift":            "1",
+		"notify_on_failover":         "1",
+		"notify_on_balance":          "1",
+		"notify_on_balance_error":    "1",
+		"notify_on_recovery":         "1",
+		"notify_on_breaker":          "1",
+		"notify_on_limit_stop":       "1",
+		"notify_on_error":            "1",
+		"notify_on_keepalive":        "1",
+		"notify_on_login":            "1",
+		"notify_on_spike":            "1",
+		"notify_on_billing_alert":    "1",
+		"traffic_spike_gb_ph":        "0",
+		"preempt_advance_switch":     "1",
+		"billing_low_balance_cny":    "0",
+		"billing_low_balance_usd":    "0",
+		"billing_cost_limit":         "0",
+		"ddns_enabled":               "0",
+		"ddns_provider":              "cloudflare",
+		"ddns_cf_auth_mode":          "token",
+		"ddns_cf_token":              "",
+		"ddns_cf_email":              "",
+		"ddns_cf_key":                "",
+		"ddns_zone_id":               "",
+		"ddns_records":               "[]",
+		"ddns_record":                "",
+		"ddns_ttl":                   "60",
+		"ddns_proxied":               "0",
+		"ddns_last_ip":               "",
+		"ddns_last_status":            "",
+		"ddns_last_at":               "0",
+		"notify_tg_enabled":          "0",
+		"notify_tg_token":            "",
+		"notify_tg_chat_id":          "",
+		"notify_tg_proxy":            "",
+		"notify_mail_enabled":        "0",
+		"notify_mail_host":           "",
+		"notify_mail_port":           "465",
+		"notify_mail_security":       "ssl",
+		"notify_mail_username":       "",
+		"notify_mail_password":       "",
+		"notify_mail_to":             "",
+		"notify_wh_enabled":          "0",
+		"notify_wh_url":              "",
+		"notify_wh_method":           "POST",
+		"notify_wh_headers":          "",
+		"notify_wh_body":             "",
+		"notify_bark_enabled":        "0",
+		"notify_bark_url":            "",
+		"notify_bark_device_key":     "",
+		"notify_bark_group":          "",
+		"notify_bark_sound":          "",
+		"notify_bark_basic_username": "",
+		"notify_bark_basic_password": "",
 	}
 }
 
@@ -423,6 +442,29 @@ func (s *Store) applySchemaV2(now int64) error {
 	return nil
 }
 
+func (s *Store) applySchemaV3(now int64) error {
+	ddl := `
+CREATE TABLE IF NOT EXISTS eip_replacements (
+    event_id    INTEGER PRIMARY KEY,
+    request_id  TEXT    NOT NULL UNIQUE,
+    server_id   INTEGER NOT NULL,
+    stage       TEXT    NOT NULL DEFAULT 'queued',
+    retry_at    INTEGER NOT NULL DEFAULT 0,
+    data        TEXT    NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_eip_replacements_server ON eip_replacements(server_id, event_id DESC);
+CREATE INDEX IF NOT EXISTS idx_eip_replacements_pending ON eip_replacements(stage, retry_at);
+`
+	if _, err := s.writeDB.Exec(ddl); err != nil {
+		return fmt.Errorf("schema v3 eip_replacements: %w", err)
+	}
+	_, _ = s.writeDB.Exec(
+		`INSERT INTO schema_migrations(version, applied_at) VALUES(3, ?) ON CONFLICT(version) DO NOTHING`,
+		now,
+	)
+	return nil
+}
+
 func (s *Store) migrateAndSeed(defaultReconcileInterval int) error {
 	if _, err := s.writeDB.Exec(schemaV1); err != nil {
 		return fmt.Errorf("apply schema v1: %w", err)
@@ -433,6 +475,9 @@ func (s *Store) migrateAndSeed(defaultReconcileInterval int) error {
 		now,
 	)
 	if err := s.applySchemaV2(now); err != nil {
+		return err
+	}
+	if err := s.applySchemaV3(now); err != nil {
 		return err
 	}
 

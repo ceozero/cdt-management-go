@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import { regionLabel } from '../regions'
 import { windowSummary } from '../keepalive'
+import { useMask } from '../privacy'
 import type { Keepalive, Server } from '../types'
 import { Badge, Empty, Meter, statusLabel, statusTone } from './ui'
 
@@ -29,6 +30,7 @@ type Props = {
   servers: Server[]
   groupedIds: Set<number>
   busyId: number | null
+  refreshingId?: number | null
   togglingId: number | null
   onAdd: () => void
   onToggle: (item: Keepalive, enabled: boolean) => void
@@ -43,6 +45,7 @@ export default function KeepaliveView({
   servers,
   groupedIds,
   busyId,
+  refreshingId,
   togglingId,
   onAdd,
   onToggle,
@@ -51,6 +54,7 @@ export default function KeepaliveView({
   onAction,
   onRefresh,
 }: Props) {
+  const mask = useMask()
   const available = servers.length - keepalives.length
 
   return (
@@ -106,10 +110,10 @@ export default function KeepaliveView({
                     <button
                       className="btn ghost icon sm"
                       title="刷新"
-                      disabled={busyId === item.server_id}
+                      disabled={refreshingId === item.server_id || busyId === item.server_id}
                       onClick={() => onRefresh(item.server_id)}
                     >
-                      {busyId === item.server_id ? (
+                      {refreshingId === item.server_id ? (
                         <LoaderCircle size={13} className="spin" />
                       ) : (
                         <RefreshCw size={13} />
@@ -144,8 +148,8 @@ export default function KeepaliveView({
 
                 {/* 身份行①：实例 ID 靠左，站点类型靠右 */}
                 <div className="meta-line">
-                  <code style={{ fontSize: 12 }} title={item.instance_id}>
-                    {item.instance_id || '未填实例 ID'}
+                  <code style={{ fontSize: 12 }} title={mask.id(item.instance_id)}>
+                    {item.instance_id ? mask.id(item.instance_id) : '未填实例 ID'}
                   </code>
                   <span
                     className={`site-tag meta-right ${item.site === 'international' ? 'intl' : ''}`}
@@ -156,7 +160,7 @@ export default function KeepaliveView({
                 {/* 身份行②：公网 IP 靠左，地域靠右 */}
                 <div className="meta-line">
                   <span className="addr-chip" title="公网 IP">
-                    {item.public_ip || '无公网 IP'}
+                    {item.public_ip ? mask.ip(item.public_ip) : '无公网 IP'}
                   </span>
                   <span className="card-region meta-right" title={item.region_id}>
                     <MapPin size={11} />
@@ -176,7 +180,7 @@ export default function KeepaliveView({
                     {dnsRecords(item.dns_record).map((record) => (
                       <span className="dns-chip" key={record} title="已绑定的 DNS 记录">
                         <Globe2 size={10} />
-                        <span className="dns-chip-text">{record}</span>
+                        <span className="dns-chip-text">{mask.domain(record)}</span>
                       </span>
                     ))}
                     {schedule && (
